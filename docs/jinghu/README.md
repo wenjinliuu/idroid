@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | `main` | 上游 `tiann/iDroid:main` 的 1:1 干净镜像 | **严禁直接提交改动**。仅做 `--ff-only` 同步上游 |
 | `jinghu` | Pad 7 Ultra 长期集成分支（薄补丁栈） | 基于 `main`，仅保留自有文档、Ubuntu 云端构建 workflow 与实机验证过的最小补丁。上游更新后通过 `git rebase main` 同步，上游已吸收的补丁自动退场 |
-| `jinghu/<topic>` | 自用功能 / CI / 提前挑入上游未合并 PR 的短分支 | 从 `jinghu` 拉出，每次只改一个变量，验证通过后合回 `jinghu` 并删除短分支 |
+| `jinghu-<topic>` | 自用功能 / CI / 提前挑入上游未合并 PR 的短分支 | 从 `jinghu` 拉出（避免与 `refs/heads/jinghu` 引用目录冲突），每次只改一个变量，验证通过后合回 `jinghu` 并删除短分支 |
 | `fix/<topic>` | 计划回馈上游 `tiann/iDroid` 的通用修复短分支 | **从干净的 `main` 拉出**，确保提交干净无下游杂质；既可直接向上游提 PR，也可 `cherry-pick` 进 `jinghu` 先行打包自测 |
 
 ### 常用同步命令
@@ -77,7 +77,7 @@ git rebase main
 
 ### 下一步待办队列（在新对话中分短分支逐项推进）
 
-- [ ] **P0（`jinghu/ci-ubuntu-apk`）**：配置固定 `ANDROID_KEYSTORE` Secret，编写独立 `ubuntu-24.04` 云端出包 workflow（复用官方 Release APK 苹果侧插件），跑通首个可覆盖安装的自签 APK。
+- [ ] **P0（`jinghu-ci-ubuntu-apk`）**：配置固定 `ANDROID_KEYSTORE` Secret，编写独立 `ubuntu-24.04` 云端出包 workflow（复用官方 Release APK 苹果侧插件），跑通首个可覆盖安装的自签 APK。
 - [ ] **P1（`fix/panvk-android17-blobcache`，从 `main` 拉出）**：排查并修复 Android 17 + 玄戒 O1 加载 `PanVK` 时在 `/vendor/lib64/egl/libGLES_mali.so!vulkanSetBlobCacheFuncsANDROID+24` 处触发 `SIGSEGV` 的根因；验证后向上游提 PR 并合入 `jinghu`。
-- [ ] **P2（`jinghu/mali-g925-perf`）**：跟踪或提前挑入上游 PR `#5795`（ARM Mali `HOST_CACHED` Shared DMA-BUF 池 + ADPF 清理）与 `#5195`（玄戒三集群调度），在 Pad 7 Ultra 实测 A/B 帧率与起手延迟改善。
+- [ ] **P2（`jinghu-mali-g925-perf`）**：跟踪或提前挑入上游 PR `#5795`（ARM Mali `HOST_CACHED` Shared DMA-BUF 池 + ADPF 清理）与 `#5195`（玄戒三集群调度），在 Pad 7 Ultra 实测 A/B 帧率与起手延迟改善。
 - [ ] **P3**：在 `PanVK` 跑通或原厂 Mali 模糊管线绕过生效后，复测 macOS 27 液态玻璃透明度效果（无黑块 + 可接受帧率）。

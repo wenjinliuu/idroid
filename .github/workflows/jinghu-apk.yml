@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Linux-only APK build for Xiaomi Pad 7 Ultra (jinghu) personal development on the fork.
+# Builds all Android/Linux/GPU components (ikernel, fwprep, gpu-host, libreims_vgpu.so,
+# Turnip, PanVK, libadrenotools, libidroid_vulkan.so, Android app) from source on
+# ubuntu-24.04 and reuses prebuilt Apple-side guest plugins & Metal bundles extracted
+# from an official tiann/iDroid release APK.
+#
+# Per TRADEMARKS.md, modified builds keep the APK strictly as a workflow artifact for
+# personal testing and never publish a public GitHub Release under iDroid's name/package.
+name: Jinghu Ubuntu APK
+
+on:
+  push:
+    branches:
+      - jinghu
+      - 'jinghu-*'
+      - 'fix/**'
+    paths-ignore:
+      - 'docs/**'
+      - 'site/**'
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/scripts/**'
+      - '.github/prompts/**'
+  workflow_dispatch:
+    inputs:
+      upstream_release:
+        description: 'Official tiann/iDroid release tag providing Apple-side guest assets (e.g. beta, v0.14.0)'
+        required: false
+        default: 'beta'
+        type: string
+
+concurrency:
+  group: jinghu-apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/jinghu' }}
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 29.0.14206865
+  UPSTREAM_REPO: tiann/iDroid
+  UPSTREAM_RELEASE: ${{ inputs.upstream_release || 'beta' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify signing key early
+        id: key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          mkdir -p build
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+            keytool -list -keystore build/debug.keystore -storepass android -alias debug >/dev/null
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Verified ANDROID_KEYSTORE secret (alias debug)"
+          elif [ "${{ github.repository_owner }}" = "wenjinliuu" ]; then
+            echo "::error::ANDROID_KEYSTORE secret is missing; refusing to produce an un-upgradeable ephemeral build"
+            exit 1
+          else
+            echo "::warning::no ANDROID_KEYSTORE secret: signing with an ephemeral debug key"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve official Apple-side assets metadata
+        id: apple-meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          META=$(gh release view "$UPSTREAM_RELEASE" -R "$UPSTREAM_REPO" --json tagName,assets)
+          ASSET_LINE=$(printf '%s' "$META" | jq -r '.assets[] | select(.name | endswith(".apk")) | "\(.name)\t\(.updatedAt)\t\(.size)\t\(.url)"' | head -n 1)
+          [ -n "$ASSET_LINE" ] || { echo "::error::No APK asset found in $UPSTREAM_REPO release $UPSTREAM_RELEASE"; exit 1; }
+          ASSET_NAME=$(printf '%s' "$ASSET_LINE" | cut -f1)
+          ASSET_UPDATED=$(printf '%s' "$ASSET_LINE" | cut -f2)
+          ASSET_SIZE=$(printf '%s' "$ASSET_LINE" | cut -f3)
+          ASSET_URL=$(printf '%s' "$ASSET_LINE" | cut -f4)
+          HASH=$(printf '%s\n%s\n%s\n' "$UPSTREAM_RELEASE" "$ASSET_NAME" "$ASSET_UPDATED:$ASSET_SIZE" | sha256sum | cut -d' ' -f1)
+          SCRIPT_HASH=$(sha256sum scripts/jinghu-extract-apple-assets.sh | cut -d' ' -f1)
+          echo "asset_name=$ASSET_NAME" >> "$GITHUB_OUTPUT"
+          echo "asset_url=$ASSET_URL" >> "$GITHUB_OUTPUT"
+          echo "cache_key=jinghu-apple-${UPSTREAM_RELEASE}-${HASH:0:16}-${SCRIPT_HASH:0:12}" >> "$GITHUB_OUTPUT"
+          echo "Using $UPSTREAM_REPO@$UPSTREAM_RELEASE asset $ASSET_NAME ($ASSET_SIZE bytes, updated $ASSET_UPDATED)"
+
+      - uses: actions/cache/restore@v6
+        id: apple-cache
+        with:
+          path: build/apple-assets
+          key: ${{ steps.apple-meta.outputs.cache_key }}
+
+      - name: Fetch and stage Apple-side guest assets
+        if: steps.apple-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/apple-stage" build/apple-assets
+          gh release download "$UPSTREAM_RELEASE" -R "$UPSTREAM_REPO" \
+            -p "${{ steps.apple-meta.outputs.asset_name }}" \
+            -D "$RUNNER_TEMP" --clobber
+          sh scripts/jinghu-extract-apple-assets.sh \
+            "$RUNNER_TEMP/${{ steps.apple-meta.outputs.asset_name }}" \
+            "$RUNNER_TEMP/apple-stage"
+          tar -cf build/apple-assets/apple.tar -C "$RUNNER_TEMP/apple-stage" .
+          rm -rf "$RUNNER_TEMP/apple-stage" "$RUNNER_TEMP/${{ steps.apple-meta.outputs.asset_name }}"
+
+      - uses: actions/cache/save@v6
+        if: steps.apple-cache.outputs.cache-hit != 'true'
+        with:
+          path: build/apple-assets
+          key: ${{ steps.apple-meta.outputs.cache_key }}
+
+      - name: Unpack Apple-side guest assets into build/
+        run: |
+          tar -xf build/apple-assets/apple.tar -C build
+          tar -tf build/apple-assets/apple.tar | cut -d/ -f1-3 | sort -u
+
+      - name: Toolchains
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
+          test -f "$JAR"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Compute split GPU cache keys
+        id: gpu-keys
+        run: |
+          MESA_PINS=$(grep -E '^(mesa|panvk) ' gpu/sources.lock | sha256sum | cut -d' ' -f1)
+          echo "mesa_pins=${MESA_PINS:0:16}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@v6
+        id: gpu-dist
+        with:
+          path: build/gpu/dist
+          key: jinghu-gpu-dist-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - uses: actions/cache/restore@v6
+        id: gpu-src
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: jinghu-gpu-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: jinghu-gpu-linux-
+
+      # Mesa Turnip + PanVK are cached separately from libadrenotools / vulkan_shim so
+      # libadrenotools / shim changes rebuild in ~15 seconds without recompiling Mesa.
+      - uses: actions/cache/restore@v6
+        id: mesa-drivers
+        with:
+          path: build/gpu/driver
+          key: jinghu-mesa-${{ env.NDK_VERSION }}-${{ steps.gpu-keys.outputs.mesa_pins }}-${{ hashFiles('gpu/patches/mesa/**', 'gpu/patches/panvk/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/env.sh') }}
+
+      - name: GPU sources (reims-vgpu + metal2vulkan)
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f "$IDX" ]; then touch -r "$IDX" "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh reims-vgpu metal2vulkan; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" "$IDX"
+            fi
+          else
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          fi
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: ikernel
+        run: scripts/build.sh
+
+      - name: GPU library
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+
+      - uses: actions/cache/save@v6
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: ${{ steps.gpu-dist.outputs.cache-primary-key }}
+
+      - uses: actions/cache/save@v6
+        if: steps.gpu-dist.outputs.cache-hit != 'true' && steps.gpu-src.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: ${{ steps.gpu-src.outputs.cache-primary-key }}
+
+      - name: GPU host
+        run: scripts/build-gpu.sh host
+
+      - name: Turnip, PanVK and libadrenotools (cold driver build)
+        if: steps.mesa-drivers.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh libadrenotools mesa panvk
+          sudo apt-get update -q
+          sudo apt-get install -y -q bison flex glslang-tools pkg-config patch spirv-tools \
+            clang-20 llvm-20-dev libclang-20-dev libclc-20-dev libllvmspirvlib-20-dev
+          LLVM_CONFIG="$(command -v llvm-config-20 || echo /usr/lib/llvm-20/bin/llvm-config)"
+          test -x "$LLVM_CONFIG"
+          sudo ln -sf "$LLVM_CONFIG" /usr/local/bin/llvm-config
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+
+      - uses: actions/cache/save@v6
+        if: steps.mesa-drivers.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/driver
+          key: ${{ steps.mesa-drivers.outputs.cache-primary-key }}
+
+      - name: Rebuild libadrenotools and Vulkan shim on cached Mesa drivers
+        if: steps.mesa-drivers.outputs.cache-hit == 'true'
+        run: |
+          scripts/gpu-sources.sh libadrenotools
+          scripts/build-gpu.sh shim
+
+      - name: APK
+        id: apk
+        run: |
+          set -euo pipefail
+          BASE_VER=$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//' || echo 0.0)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          export VERSION_NAME="${BASE_VER}-jinghu.${GITHUB_RUN_NUMBER}-g${SHORT_SHA}"
+          # Strictly monotonic across branch switches/rebases so Android always allows overwrite install.
+          export VERSION_CODE=$((100000 + GITHUB_RUN_NUMBER))
+          scripts/build-apk.sh | tee build/apk.log
+          if grep '^build-apk.sh: no' build/apk.log; then
+            echo "::error::Missing APK component detected in build-apk.sh output"
+            exit 1
+          fi
+          unzip -l build/apk/idroid.apk > build/apk-contents.txt
+          for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so \
+                     libhook_impl.so libmain_hook.so libgpuhost.so libreims_vgpu.so libikernel.so libfwprep.so; do
+            grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
+              { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
+          done
+          for asset in assets/gpu/reims-graphics.bundle/reims-graphics \
+                       assets/gpu-mac/reims-graphics.bundle/Contents/MacOS/reims-graphics \
+                       assets/audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio \
+                       assets/daemons/idroid-daemon assets/daemons-tv/idroid-daemon \
+                       assets/daemons-mac/idroid-dns assets/daemons-mac/idroid-mac-input assets/daemons-mac/idroid-location \
+                       assets/hooks-ios/launchdhook-idroid.dylib assets/hooks-ios/SystemHook-idroid.dylib \
+                       assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib; do
+            grep -q "$asset\$" build/apk-contents.txt ||
+              { echo "::error::APK has no $asset"; exit 1; }
+          done
+          BT_DIR="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT_DIR/apksigner" verify --print-certs build/apk/idroid.apk
+          NAME="iDroid-jinghu-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          echo "version=$VERSION_NAME ($VERSION_CODE)" >> "$GITHUB_OUTPUT"
+
+      - name: Android unit tests
+        run: |
+          JAR37="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          JAR36="$ANDROID_HOME/platforms/android-36/android.jar"
+          [ -f "$JAR36" ] || JAR36="$JAR37"
+          CP="build/apk/classes:$JAR36"
+          mkdir -p build/hid-tests
+          for test in GamepadAudio GamepadInput GamepadPairing GamepadRumble GamepadTouch KeyboardUsage MouseState; do
+            javac --release 8 -Xlint:-options -cp "$CP" -d build/hid-tests "tests/host/${test}Test.java"
+            java -cp "build/hid-tests:$CP" "dev.idroid.panel.${test}Test"
+          done
+          CP37="build/apk/classes:$JAR37"
+          mkdir -p build/panel-tests build/tv-tests
+          for test in GpuDriver ExitArchive SendActivity SendActivityStream; do
+            javac --release 8 -Xlint:-options -cp "$CP37" -d build/panel-tests "tests/android/${test}Test.java"
+            java -cp "build/panel-tests:$CP37" "dev.idroid.panel.${test}Test"
+          done
+          javac --release 8 -Xlint:-options -cp "$CP37" -d build/tv-tests tests/android/TvRemoteTest.java
+          java -cp "build/tv-tests:$CP37" dev.idroid.panel.TvRemoteTest
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ikernel-${{ env.NAME }}
+          path: build/android/ikernel
+          retention-days: 14
+          if-no-files-found: error
