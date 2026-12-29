@@ -75,9 +75,9 @@ git rebase main
 
 - **液态玻璃说明**：上游 PR `#1823`（`tools/fwprep/macos.go`）默认开启 `reduceTransparency = true`；实测在原厂 Mali 驱动下关闭「降低透明度」会出现模糊黑块（与上游 `#5808` / `#4470` 一致），`#5808` 报告切换到 PanVK 可彻底消除该黑块。
 
-### 下一步待办队列（在新对话中分短分支逐项推进）
+### 下一步待办队列（分短分支逐项推进）
 
-- [ ] **P0（`jinghu-ci-ubuntu-apk`）**：配置固定 `ANDROID_KEYSTORE` Secret，编写独立 `ubuntu-24.04` 云端出包 workflow（复用官方 Release APK 苹果侧插件），跑通首个可覆盖安装的自签 APK。
-- [ ] **P1（`fix/panvk-android17-blobcache`，从 `main` 拉出）**：排查并修复 Android 17 + 玄戒 O1 加载 `PanVK` 时在 `/vendor/lib64/egl/libGLES_mali.so!vulkanSetBlobCacheFuncsANDROID+24` 处触发 `SIGSEGV` 的根因；验证后向上游提 PR 并合入 `jinghu`。
-- [ ] **P2（`jinghu-mali-g925-perf`）**：跟踪或提前挑入上游 PR `#5795`（ARM Mali `HOST_CACHED` Shared DMA-BUF 池 + ADPF 清理）与 `#5195`（玄戒三集群调度），在 Pad 7 Ultra 实测 A/B 帧率与起手延迟改善。
-- [ ] **P3**：在 `PanVK` 跑通或原厂 Mali 模糊管线绕过生效后，复测 macOS 27 液态玻璃透明度效果（无黑块 + 可接受帧率）。
+- [x] **P0（`jinghu-ci-ubuntu-apk` → 已合入 `jinghu`）**：配置固定 `ANDROID_KEYSTORE` Secret，落地独立 `ubuntu-24.04` 云端出包 workflow（[`.github/workflows/jinghu-apk.yml`](../../.github/workflows/jinghu-apk.yml) + [`scripts/jinghu-extract-apple-assets.sh`](../../scripts/jinghu-extract-apple-assets.sh)），拆分 `gpu-dist` 与 Mesa/PanVK 缓存实现 `libadrenotools` / `vulkan_shim` 约 2.5 分钟增量出包；按 `TRADEMARKS.md` 仅输出 Actions Artifact 不发公开 Release。
+- [ ] **P1（`fix/panvk-android17-blobcache`，从 `main` 拉出，待真机验证）**：已定位根因——HyperOS Android 17 的 `libvulkan.so` 在 `vkCreateDevice` 内部调 `android_load_sphal_library("/system/vendor/lib64/egl/libGLES_mali.so")` 并把 PanVK 的 `VkDevice` 传给 `vulkanSetBlobCacheFuncsANDROID`，因 `libadrenotools` 仅拦截 `vulkan.` 而放行导致 `SIGSEGV`。已在 `gpu/patches/libadrenotools/` 补丁拦截自定义驱动模式下的 `libGLES_mali` 旁路加载，并已编出实测包 `iDroid-jinghu-2-cf01ff6a.apk`（Run `#52581642140`）；待 Pad 7 Ultra 真机实测确认后向上游提 PR 并合入 `jinghu`。
+- [ ] **P2（`jinghu-mali-g925-perf`）**：已审计上游 PR `#5795`（`MERGEABLE` 且全套 CI 全绿，针对 `ARM_PROPRIETARY` Mali 启用 `HOST_CACHED` Shared DMA-BUF 池并过滤 macOS/iOS `.appex` 与僵尸 TID，直击 `pool: none` 与 31 槽 ADPF 爆满）；待 P1 真机基线确认后单变量挑入实测 A/B（`#5195` 当前存在冲突且 ADPF 重叠，暂后置）。
+- [ ] **P3（关联上游 `#5818`）**：在 `PanVK` 真机跑通后复测 macOS 27 关闭「降低透明度」的液态玻璃效果与帧率，区分原厂 Mali 驱动问题与 `v0.14.0`（`#5674`/`#5786`/`#5787`）共享渲染层回归。
