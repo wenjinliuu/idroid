@@ -1,0 +1,83 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Xiaomi Pad 7 Ultra (`jinghu`) 适配与分支设计
+
+本目录记录 `wenjinliuu/idroid`（[`tiann/iDroid`](https://github.com/tiann/iDroid) 下游 Fork）面向 **Xiaomi Pad 7 Ultra（`jinghu` / `25032RP42C` / 玄戒 XRING O1 / Mali-G925）** 的分支治理、云端构建架构、实测基线与后续待办。
+
+> 所有自有文档独立放在 `docs/jinghu/` 下，不修改上游 `README.md`、`AGENTS.md` 等公共文件，保证后续 `git rebase main` 同步上游零冲突。
+
+---
+
+## 1. 目标设备基线
+
+- **机型**：Xiaomi Pad 7 Ultra（代号 `jinghu`，型号 `25032RP42C`，`3200×2136 @ 120 Hz` OLED）
+- **平台**：Xiaomi XRING O1（10 核 ARM64，Mali-G925-Immortalis）
+- **系统基线**（2026-12-30 实测）：Android 17（API 37，ROM `CP2A.260605.016`，内核 `6.18.21-android17-5-g284297031c53-abogki553682993-4k`），12.1 GB RAM
+- **前提约束**：**Bootloader 锁定、无 Root、不刷写任何分区**，完全以普通 Android App 方式运行与测试（主要目标为 **macOS 27.2.1**，兼顾 iPadOS 对照验证）
+
+---
+
+## 2. 三层分支与上游同步规范
+
+| 分支 | 定位 | 规则 |
+| --- | --- | --- |
+| `main` | 上游 `tiann/iDroid:main` 的 1:1 干净镜像 | **严禁直接提交改动**。仅做 `--ff-only` 同步上游 |
+| `jinghu` | Pad 7 Ultra 长期集成分支（薄补丁栈） | 基于 `main`，仅保留自有文档、Ubuntu 云端构建 workflow 与实机验证过的最小补丁。上游更新后通过 `git rebase main` 同步，上游已吸收的补丁自动退场 |
+| `jinghu/<topic>` | 自用功能 / CI / 提前挑入上游未合并 PR 的短分支 | 从 `jinghu` 拉出，每次只改一个变量，验证通过后合回 `jinghu` 并删除短分支 |
+| `fix/<topic>` | 计划回馈上游 `tiann/iDroid` 的通用修复短分支 | **从干净的 `main` 拉出**，确保提交干净无下游杂质；既可直接向上游提 PR，也可 `cherry-pick` 进 `jinghu` 先行打包自测 |
+
+### 常用同步命令
+
+```sh
+# 1. 快进同步上游 main
+git fetch upstream
+git checkout main
+git merge --ff-only upstream/main
+git push origin main
+
+# 2. 将 jinghu 补丁栈变基到最新上游
+git checkout jinghu
+git rebase main
+```
+
+### 上游协作红线
+
+- **DCO 签名**：所有提交必须使用 `git commit -s`（携带 `Signed-off-by`），否则无法合入上游 PR（见 [`CONTRIBUTING.md`](../../CONTRIBUTING.md)）。
+- **Clean-Room 原则**：严禁提交任何苹果固件、二进制或直接复制自 APSL 苹果开源源码的代码。
+- **商标与包名**：个人调试自用无需改名；若对外公开发布魔改 APK，必须按 [`TRADEMARKS.md`](../../TRADEMARKS.md) 修改应用名称、包名（不可沿用 `dev.idroid.panel`）和图标/开机图。
+
+---
+
+## 3. 构建与测试架构（GitHub Actions 纯 Ubuntu 出包）
+
+为避免在磁盘受限的本地 Linux 主机拉取数十 GB 的 NDK / Rust / Mesa 编译缓存，且绕开上游 `.github/workflows/apk.yml` 中作者自建私有 Mac Runner（`runs-on: xcode-27`），采用**云端纯 `ubuntu-24.04` 构建 + 固定个人签名**方案：
+
+1. **云端免费编译（公开 Fork）**：
+   - 在 `jinghu` 分支新增独立工作流文件（例如 `.github/workflows/jinghu-apk.yml`，不改动上游 `apk.yml`），仅使用 GitHub 免费的 `ubuntu-24.04` Runner。
+   - **Android / Linux 侧全量编译**：`ikernel`、`fwprep`、`gpu-host`、`libreims_vgpu.so`（含 `metal2vulkan` 补丁）、`libidroid_vulkan.so`、`libvulkan_panfrost.so` 与 Android Java App。
+   - **Apple 侧预编插件复用**：自动下载对应基线版本的官方 `tiann/iDroid` Release APK，提取其中未改动的苹果侧预编小插件（`assets/gpu-mac`、`assets/audio-mac`、`assets/daemons` 等）直接复用进打包目录。
+2. **固定个人签名与保留 65 GB 固件**：
+   - 在 Fork 仓库 Secrets 配置一把固定不变的 `ANDROID_KEYSTORE`（base64 编码）。
+   - 平板首次从官方签名切到个人签名 APK 后（可通过本地备份 IPSW 免重下 14 GB），**后续所有自编 APK 均直接覆盖安装，65 GB macOS 系统与数据完整保留**。
+3. **本地主机职责**：
+   - 本机（`/home/ubuntu/projects/idroid`）仅保持轻量源码树，用于阅读源码、分析平板导出的 `Share logs` ZIP、编写补丁、管理分支与推送触发 CI。
+
+---
+
+## 4. `v0.14.0` 实机基线与优先待办（2026-12-30）
+
+### 已采集基线摘要（`iDroid 0.14.0` / `80bc3041`，macOS 27.2.1）
+
+| 轮次 | 实际 GPU 驱动 | 分辨率 / 刷新率 | 管线缓存命中 / 编译 | `jetsam` | 帧率 / 超时 | 关键结论 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Run 1 | 系统 Mali (`pool: none`) | 自动 / 120 Hz | 30% / 19.68 s | 172 | P50 26.7 / P90 64.4，超时 90 次 | 首次冷编译 983 条管线 + 19.8 GB 可写比对拷贝 + ADPF 31/121 槽满 |
+| Run 2 | 选 PanVK → **崩溃回退系统 Mali** | `2560×1708` / 120 Hz | 96.2% / 0.85 s | 20 | P50 21.8 / P90 79.2，超时 66 次 | **实锤新 Bug**：PanVK 启动瞬间在 `libGLES_mali.so!vulkanSetBlobCacheFuncsANDROID+24` SIGSEGV（`0x10000000800`） |
+| Run 3 | 系统 Mali (`pool: none`) | 降分辨率 / 120 Hz | 97.4% / 0.44 s | **0** | 流畅段 **86–115 FPS（1.3–2.5 ms）**，起手掉至 8–9 FPS，超时 53 次 | 内存压到 536 MB 零 `jetsam`；起手卡顿源于 ADPF 31/114 爆满导致玄戒 O1 升频滞后 + `pool: none` 拷贝抖动 |
+
+- **液态玻璃说明**：上游 PR `#1823`（`tools/fwprep/macos.go`）默认开启 `reduceTransparency = true`；实测在原厂 Mali 驱动下关闭「降低透明度」会出现模糊黑块（与上游 `#5808` / `#4470` 一致），`#5808` 报告切换到 PanVK 可彻底消除该黑块。
+
+### 下一步待办队列（在新对话中分短分支逐项推进）
+
+- [ ] **P0（`jinghu/ci-ubuntu-apk`）**：配置固定 `ANDROID_KEYSTORE` Secret，编写独立 `ubuntu-24.04` 云端出包 workflow（复用官方 Release APK 苹果侧插件），跑通首个可覆盖安装的自签 APK。
+- [ ] **P1（`fix/panvk-android17-blobcache`，从 `main` 拉出）**：排查并修复 Android 17 + 玄戒 O1 加载 `PanVK` 时在 `/vendor/lib64/egl/libGLES_mali.so!vulkanSetBlobCacheFuncsANDROID+24` 处触发 `SIGSEGV` 的根因；验证后向上游提 PR 并合入 `jinghu`。
+- [ ] **P2（`jinghu/mali-g925-perf`）**：跟踪或提前挑入上游 PR `#5795`（ARM Mali `HOST_CACHED` Shared DMA-BUF 池 + ADPF 清理）与 `#5195`（玄戒三集群调度），在 Pad 7 Ultra 实测 A/B 帧率与起手延迟改善。
+- [ ] **P3**：在 `PanVK` 跑通或原厂 Mali 模糊管线绕过生效后，复测 macOS 27 液态玻璃透明度效果（无黑块 + 可接受帧率）。
