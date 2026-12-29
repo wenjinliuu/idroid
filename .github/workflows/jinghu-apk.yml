@@ -247,9 +247,15 @@ jobs:
 
       - name: APK
         id: apk
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BASE_VER=$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//' || echo 0.0)
+          BASE_VER=$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//' || true)
+          if [ -z "$BASE_VER" ]; then
+            BASE_VER=$(gh release list -R "$UPSTREAM_REPO" --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null | sed 's/^v//' || true)
+          fi
+          [ -n "$BASE_VER" ] || BASE_VER=0.0
           SHORT_SHA=$(git rev-parse --short HEAD)
           export VERSION_NAME="${BASE_VER}-jinghu.${GITHUB_RUN_NUMBER}-g${SHORT_SHA}"
           # Strictly monotonic across branch switches/rebases so Android always allows overwrite install.
