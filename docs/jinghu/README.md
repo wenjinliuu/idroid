@@ -75,9 +75,16 @@ git rebase main
 
 - **液态玻璃说明**：上游 PR `#1823`（`tools/fwprep/macos.go`）默认开启 `reduceTransparency = true`；实测在原厂 Mali 驱动下关闭「降低透明度」会出现模糊黑块（与上游 `#5808` / `#4470` 一致），`#5808` 报告切换到 PanVK 可彻底消除该黑块。
 
-### 下一步待办队列（分短分支逐项推进）
+### 下一步待办队列（分阶段推进）
 
-- [x] **P0（`jinghu-ci-ubuntu-apk` → 已合入 `jinghu`）**：配置固定 `ANDROID_KEYSTORE` Secret，落地独立 `ubuntu-24.04` 云端出包 workflow（[`.github/workflows/jinghu-apk.yml`](../../.github/workflows/jinghu-apk.yml) + [`scripts/jinghu-extract-apple-assets.sh`](../../scripts/jinghu-extract-apple-assets.sh)），拆分 `gpu-dist` 与 Mesa/PanVK 缓存实现 `libadrenotools` / `vulkan_shim` 约 2.5 分钟增量出包；按 `TRADEMARKS.md` 仅输出 Actions Artifact 不发公开 Release。
-- [x] **P1（`fix/panvk-android17-blobcache` → 已合入 `jinghu`，上游 PR [`tiann/iDroid#5857`](https://github.com/tiann/iDroid/pull/5857)）**：已定位并真机验证修复——HyperOS Android 17 的 `libvulkan.so` 在 `vkCreateDevice` 内部调 `android_load_sphal_library("/system/vendor/lib64/egl/libGLES_mali.so")` 并把 PanVK 的 `VkDevice` 传给 `vulkanSetBlobCacheFuncsANDROID` 触发 `SIGSEGV`。补丁拦截自定义驱动模式下的 `libGLES_mali` 后，Pad 7 Ultra 实测 PanVK 50 ms 内拉起并开启 `pool: shared dma-buf (2048 MiB)`，连跑 10.5 分钟 / 17,727 帧零崩溃（活跃中位 33.6 FPS、P90 90.1、峰值 121 FPS，液态玻璃恢复显示）。
-- [ ] **P2（`jinghu-mali-g925-perf`）**：挑入上游 PR `#5795`（`MERGEABLE` 且全套 CI 全绿，针对 `ARM_PROPRIETARY` Mali 启用 `HOST_CACHED` Shared DMA-BUF 池并过滤 macOS/iOS `.appex` 与僵尸 TID，同时治 PanVK 的 31/170 ADPF 槽满与原厂 Mali 的 `pool: none`），在 Pad 7 Ultra 做 PanVK vs 原厂 Mali 同机 A/B。
-- [ ] **P3（液态玻璃质感与 PanVK 重负载卡顿，关联 `#5818`）**：PanVK 下液态玻璃已恢复显示但效果打折，已定位 [Gpu.java](../../app/src/dev/idroid/panel/Gpu.java) 对 PanVK 默认强制 `RB_DISABLE_GPU=1`（RenderBox 退回 CPU 渲染）及默认隐藏 feedback loop（`rt-passes-apart = 27,296`），且重度 IOSurface 场景存在 `rt-imports-region` 全拒与 99.7 GB CPU 比对；待 P2 A/B 后针对性验证 `RB_DISABLE_GPU=0` 与 `IDROID_VULKAN_HIDE_FEEDBACK_LOOP=0`。
+- [x] **P0（已合入 `jinghu`）**：配置固定 `ANDROID_KEYSTORE` Secret，落地独立 `ubuntu-24.04` 云端出包 workflow（[`.github/workflows/jinghu-apk.yml`](../../.github/workflows/jinghu-apk.yml) + [`scripts/jinghu-extract-apple-assets.sh`](../../scripts/jinghu-extract-apple-assets.sh)），拆分 `gpu-dist` 与 Mesa/PanVK 缓存实现 `libadrenotools` / `vulkan_shim` 约 2.5 分钟增量出包；按 `TRADEMARKS.md` 仅输出 Actions Artifact 不发公开 Release。
+- [x] **P1（已合入上游 `tiann/iDroid#5857` / `v0.14.1`）**：修复 HyperOS Android 17 `libvulkan.so` 在 `vkCreateDevice` 中误加载原厂 `libGLES_mali.so` 触发 `SIGSEGV` 的问题。PanVK 在 Pad 7 Ultra 上稳定启用 `pool: shared dma-buf (2048 MiB)`，彻底消除原厂 Mali 液态玻璃模糊黑块。
+- [x] **P2（调度与易用性，Run 8–10 实测验证）**：
+  - 挑入 `#5795` 的 ADPF `.appex` 与僵尸 TID 过滤；为 Mesa `MESA_VK_ENABLE_SUBMIT_THREAD` 线程命名 `panvk-submit` 并纳入 `ThreadKind::kFrame`（P 核 + `nice -8`）；启用 Android 15+/17 API 35+ `APerformanceHint_reportActualWorkDuration2` 分离式 GPU+CPU 耗时上报。Run 10 实测 `rt-commit-to-scheduled > 33 ms` 全程归零（0/0/0），活跃中位 3.10 ms，顺滑拖动段达 110–121 FPS。
+  - 验证并回滚了 `IDROID_VULKAN_HIDE_FEEDBACK_LOOP=0`（PanVK 缺少 `VK_EXT_rasterization_order_attachment_access` / coherent tile image，开启会导致 pass 重启暴涨 40×）。
+  - 设置页「反馈与诊断」新增一键「保存日志到本地 / Save logs to Downloads」（`MediaStore.Downloads`），绕开 HyperOS 分享面板缺少「保存到文件」的问题。
+- [ ] **P3（`v0.14.1` 同步 + PanVK 带宽与零拷贝四连优化，待实机验证）**：
+  1. `jinghu` 变基至上游 `v0.14.1`（纳入 `#5633` FramePace CPU/GPU 分离、`#5870` PanVK `tess_heap` 延迟分配、`#5748`、`#5791` 等）。
+  2. **PanVK `COMPOSER_OVERLAY`**：`DisplayOut::ahb_sink()` 默认使用 `COMPOSER_OVERLAY`（释放 PanVK `VkAndroidHardwareBufferUsageANDROID` 查询自动附加 `MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER`），保留 `IDROID_PANVK_OVERLAY=0` 兜底开关。
+  3. **Mali-G925 2D Color AFBC**：将 `metal2vulkan` 中 PanVK 的 `DriverBug::OptimalColorAfbc` 收窄至 `gpu_id < 0xd000_0000`（`PAN_ARCH < 13`），为 5th-Gen v13 Mali-G925-Immortalis 重新开启硬件 AFBC。
+  4. **零拷贝 Shared DMA-BUF 纹理 + `/dev/dma_heap/system-uncached` 区域块**：新增 `Laid::SharedDmaBuf` 实现 Shared DMA-BUF 池原地纹理绑定（消除 `OverCause::Dedicated` 16–30 GB 拷贝风暴）；在 `metal2vulkan`/`reims-vgpu`/`gpu-host`/`ikernel` 落地直接 dma-buf 区域块，对非 IO 一致驱动启动时实测 `/dev/dma_heap/system-uncached` 双向 GPU 一致性通过后才启用，消除 `rt-imports-region` 全拒与 81–99 GB CPU shadow compare。
