@@ -120,3 +120,4 @@ Runtime-clamp-maxFragmentDualSrcAttachments-to-1-on-.patch
 Runtime-avoid-capture-replay-on-Samsung-drivers.patch
 Runtime-scope-PanVK-OptimalColorAfbc-workaround-to-p.patch
 Runtime-lay-Shared-DMA-BUF-pool-textures-in-place.patch
+Runtime-support-direct-padded-and-uncached-dma-buf-r.patch

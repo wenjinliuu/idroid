@@ -1851,7 +1851,12 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       return kIOReturnNoMemory;
     }
   }
-  if (recv_fd >= 0) ::close(recv_fd);
+  struct CloseRecvFd {
+    int* fd;
+    ~CloseRecvFd() {
+      if (*fd >= 0) ::close(*fd);
+    }
+  } close_recv_fd{&recv_fd};
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;
@@ -1866,10 +1871,12 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     }
   }
   if (rp.map_size != 0) {
+    const int map_fd = recv_fd >= 0 ? recv_fd : g_region_fd;
+    const off_t map_off = recv_fd >= 0 ? 0 : static_cast<off_t>(rp.map_offset);
     if (!g_window || rp.map_offset > g_record.region_size ||
         rp.map_size > g_record.region_size - rp.map_offset ||
         mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
-             MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
+             MAP_SHARED | MAP_FIXED, map_fd, map_off) == MAP_FAILED) {
       logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
            (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
       return kIOReturnNoMemory;

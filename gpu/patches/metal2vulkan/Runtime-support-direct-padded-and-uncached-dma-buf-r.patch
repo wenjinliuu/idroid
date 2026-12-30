@@ -1,0 +1,609 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wenjinliuu <wenjinliuu@outlook.com>
+Date: Wed, 30 Dec 2026 07:01:11 +0000
+Subject: [PATCH] Runtime: support direct padded and uncached dma-buf region
+ imports
+
+Query external buffer requirements via vkCreateBuffer +
+vkGetBufferMemoryRequirements first (falling back to
+vkGetDeviceBufferMemoryRequirements), allow padded dma-buf backing
+allocations (balancing imported/freed byte gauges against Own::Import
+bytes), and expose Device::imports_host_memory(),
+Device::dma_buf_backing_size(), Device::region_dma_heap_uncached(), and
+Device::import_coherent_dma_buf().
+
+On aarch64 Android devices whose default Shared memory type is
+non-coherent and that lack VK_EXT_external_memory_host (such as Mesa
+PanVK over kbase), probe a 64 KiB /dev/dma_heap/system-uncached buffer
+at startup using export::probe_dmabuf_gpu_coherence against warmed CPU
+cache lines with zero flushes/invalidates. Only when that hardware probe
+succeeds may import_coherent_dma_buf() import host-registered uncached
+region dma-bufs into a HOST_VISIBLE | HOST_COHERENT memory type while
+keeping regular import_dma_buf() strict.
+
+Bump RUNTIME_VERSION from 2752 to 2753.
+
+Upstream-Status: Pending
+Signed-off-by: wenjinliuu <wenjinliuu@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs |   7 +-
+ crates/metal2vulkan-runtime/src/export.rs |   4 +-
+ crates/metal2vulkan-runtime/src/import.rs | 362 +++++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/memory.rs |  22 +-
+ crates/metal2vulkan/src/cache/mod.rs      |   2 +-
+ 5 files changed, 383 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b36ae353355f96c0e20f38b0d00f340973e45ab4..6206560371d367cb1e3c2017ffeb1abec08aff20 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1032,7 +1032,6 @@ impl Device {
+ 
+         let (layout, planes_layout, inputs_layout, kernel_layouts) = layouts;
+ 
+-        let queue = Mutex::new(first_queue);
+         // SAFETY: the device was made with `queue_count` queues of `family` (1 or 2).
+         let present_queue =
+             (queue_count >= 2).then(|| Mutex::new(unsafe { device.get_device_queue(family, 1) }));
+@@ -1068,6 +1067,12 @@ impl Device {
+             imports.with_sparse(&device, properties.limits.sparse_address_space_size, sparse);
+         #[cfg(not(unix))]
+         let mut imports = imports;
++        #[cfg(unix)]
++        if coherence.is_some() {
++            // SAFETY: `device` is live and `first_queue` is exclusively held during init.
++            unsafe { imports.probe_uncached_dmabuf(&device, first_queue, family) };
++        }
++        let queue = Mutex::new(first_queue);
+         let fault = (capabilities
+             .extensions
+             .contains(&ash::ext::device_fault::NAME))
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index 9abf9c78e85f3701fa5f91889c9d6d6a7c8b9c4f..3fd32e15c4ea4956dc17553372165a1b802577fd 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -400,7 +400,7 @@ unsafe fn probe_shared_dmabuf(
+ }
+ 
+ #[cfg(target_os = "android")]
+-enum ProbeSync {
++pub(crate) enum ProbeSync {
+     /// Probe completed (or did not submit); carries whether GPU <-> `mmap` was coherent.
+     Done(bool),
+     /// Unrecoverable synchronization failure; `idle` indicates whether the GPU is confirmed idle
+@@ -412,7 +412,7 @@ enum ProbeSync {
+ /// maintenance (`vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges`), catching drivers
+ /// whose exported `dma-buf` fell back to a CPU-cached heap on a non-IO-coherent SoC.
+ #[cfg(target_os = "android")]
+-unsafe fn probe_dmabuf_gpu_coherence(
++pub(crate) unsafe fn probe_dmabuf_gpu_coherence(
+     device: &ash::Device,
+     queue: vk::Queue,
+     queue_family: u32,
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 54b4ac50dd315ef5a32c7f81679cacfe8468494a..700d4b613ca38780127c749da7e9fbff09af2453 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -116,6 +116,11 @@ pub(crate) struct Imports {
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+     pub(crate) dma_buf_types: DmaBufTypes,
++    /// Whether importing a `/dev/dma_heap/system-uncached` dma-buf into a `HOST_COHERENT` type
++    /// passed the startup bidirectional GPU <-> `mmap` coherence probe on a device whose default
++    /// Shared memory type is non-coherent (`core.coherence.is_some()`).
++    #[cfg(unix)]
++    pub(crate) uncached_dmabuf_coherent: bool,
+ }
+ 
+ /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+@@ -240,6 +245,179 @@ impl Imports {
+             non_coherent_host_import,
+             #[cfg(unix)]
+             dma_buf_types,
++            #[cfg(unix)]
++            uncached_dmabuf_coherent: false,
++        }
++    }
++
++    /// On aarch64 Android devices whose default Shared memory type is non-coherent and that lack
++    /// `VK_EXT_external_memory_host`, probes whether importing a 64 KiB
++    /// `/dev/dma_heap/system-uncached` dma-buf into a `HOST_VISIBLE | HOST_COHERENT` type is
++    /// bidirectionally coherent with the GPU without explicit cache maintenance.
++    ///
++    /// # Safety
++    ///
++    /// `device` is live, `queue` belongs to `queue_family`, and `queue` is exclusively held
++    /// throughout device initialization.
++    #[cfg(unix)]
++    pub(crate) unsafe fn probe_uncached_dmabuf(
++        &mut self,
++        device: &ash::Device,
++        queue: vk::Queue,
++        queue_family: u32,
++    ) {
++        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
++        {
++            use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
++            if self.host.is_some() {
++                return;
++            }
++            let Some(fds) = &self.dma_buf else {
++                return;
++            };
++            const PROBE_LEN: u64 = 64 << 10;
++            const PATH: &[u8] = b"/dev/dma_heap/system-uncached\0";
++            #[repr(C)]
++            struct DmaHeapAllocationData {
++                len: u64,
++                fd: u32,
++                fd_flags: u32,
++                heap_flags: u64,
++            }
++            const DMA_HEAP_IOCTL_ALLOC: libc::c_int = 0xc018_4800u32 as libc::c_int;
++
++            // SAFETY: `PATH` is NUL-terminated.
++            let heap_fd = unsafe {
++                libc::open(
++                    PATH.as_ptr().cast::<libc::c_char>(),
++                    libc::O_RDONLY | libc::O_CLOEXEC,
++                )
++            };
++            if heap_fd < 0 {
++                return;
++            }
++            let mut data = DmaHeapAllocationData {
++                len: PROBE_LEN,
++                fd: 0,
++                fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
++                heap_flags: 0,
++            };
++            // SAFETY: `heap_fd` is an open dma-heap device fd and `data` matches kernel ABI.
++            let rc = unsafe { libc::ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &mut data) };
++            // SAFETY: `heap_fd` was opened above.
++            unsafe { libc::close(heap_fd) };
++            if rc < 0 {
++                return;
++            }
++            // SAFETY: `DMA_HEAP_IOCTL_ALLOC` succeeded and returned a new open dma-buf fd.
++            let fd = unsafe { OwnedFd::from_raw_fd(data.fd as libc::c_int) };
++            let Ok(offered) = fd_types(fds, &fd) else {
++                return;
++            };
++            let handle = ImportHandle::DmaBuf;
++            let needs = memory::external_requirements(
++                device,
++                PROBE_LEN,
++                handle.vk(),
++                vk::BufferCreateFlags::empty(),
++            );
++            if needs.size > PROBE_LEN {
++                return;
++            }
++            let Ok(index) = dma_buf_type(
++                handle,
++                true,
++                offered,
++                needs.memory_type_bits,
++                &self.dma_buf_types,
++            ) else {
++                return;
++            };
++            if (self.dma_buf_types.coherent & (1u32 << index)) == 0 {
++                return;
++            }
++            let Ok(dup) = fd.try_clone() else {
++                return;
++            };
++            let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
++                .handle_types(handle.vk());
++            let buf_info = vk::BufferCreateInfo::default()
++                .push_next(&mut ext_buf)
++                .size(PROBE_LEN)
++                .usage(floor::BUFFER_USAGE)
++                .sharing_mode(vk::SharingMode::EXCLUSIVE);
++            // SAFETY: `device` is live and `buf_info` is valid.
++            let Ok(buffer) = (unsafe { device.create_buffer(&buf_info, None) }) else {
++                return;
++            };
++            let named = identity(dup.as_raw_fd());
++            let raw = dup.into_raw_fd();
++            let mut import = vk::ImportMemoryFdInfoKHR::default()
++                .handle_type(handle.vk())
++                .fd(raw);
++            let mut flags = memory::payload_flags();
++            let alloc_info = vk::MemoryAllocateInfo::default()
++                .allocation_size(PROBE_LEN)
++                .memory_type_index(index)
++                .push_next(&mut import)
++                .push_next(&mut flags);
++            // SAFETY: `index` is offered by `fd_types` and `needs`, and `raw` is a fresh dup.
++            let Ok(mem) = (unsafe { device.allocate_memory(&alloc_info, None) }) else {
++                if named.is_some() && named == identity(raw) {
++                    // SAFETY: `raw` still names our unimported dup.
++                    drop(unsafe { OwnedFd::from_raw_fd(raw) });
++                }
++                // SAFETY: `buffer` is unused.
++                unsafe { device.destroy_buffer(buffer, None) };
++                return;
++            };
++            let mut idle = true;
++            // SAFETY: `mem` satisfies `buffer`'s requirements.
++            if unsafe { device.bind_buffer_memory(buffer, mem, 0) }.is_ok() {
++                // SAFETY: `fd` is a live `PROBE_LEN`-byte dma-buf.
++                let mapped = unsafe {
++                    libc::mmap(
++                        std::ptr::null_mut(),
++                        PROBE_LEN as usize,
++                        libc::PROT_READ | libc::PROT_WRITE,
++                        libc::MAP_SHARED,
++                        fd.as_raw_fd(),
++                        0,
++                    )
++                };
++                if mapped != libc::MAP_FAILED {
++                    // SAFETY: `queue` is exclusively held and `mapped` maps `buffer`.
++                    match unsafe {
++                        crate::export::probe_dmabuf_gpu_coherence(
++                            device,
++                            queue,
++                            queue_family,
++                            buffer,
++                            mapped.cast::<u8>(),
++                        )
++                    } {
++                        crate::export::ProbeSync::Done(coherent) => {
++                            self.uncached_dmabuf_coherent = coherent;
++                        }
++                        crate::export::ProbeSync::Failed { idle: done, .. } => {
++                            idle = done;
++                        }
++                    }
++                    // SAFETY: `mapped` was returned by `mmap` above.
++                    unsafe { libc::munmap(mapped, PROBE_LEN as usize) };
++                }
++            }
++            if idle {
++                // SAFETY: the probe queue is idle or no GPU work was submitted.
++                unsafe {
++                    device.destroy_buffer(buffer, None);
++                    device.free_memory(mem, None);
++                }
++            }
++        }
++        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
++        {
++            let _ = (device, queue, queue_family);
+         }
+     }
+ 
+@@ -856,6 +1034,52 @@ pub(crate) fn host_type_for(
+ }
+ 
+ impl Device {
++    /// Whether the device imports host memory by pointer (`VK_EXT_external_memory_host`).
++    pub fn imports_host_memory(&self) -> bool {
++        self.core().imports.host.is_some()
++    }
++
++    /// The page-aligned backing size in bytes a Linux dma-buf needs in order to be imported as a
++    /// block of `len` logical bytes via [`Device::import_dma_buf`] or
++    /// [`Device::import_coherent_dma_buf`].
++    ///
++    /// On some drivers (for example Qualcomm Adreno), a buffer created for `DMA_BUF_EXT` reports
++    /// `VkMemoryRequirements::size` larger than its logical `len`. Returns `None` if the device is
++    /// closed, does not import dma-bufs, cannot import a coherent dma-buf (neither IO-coherent nor
++    /// verified `/dev/dma_heap/system-uncached`), or `len` is invalid.
++    #[cfg(unix)]
++    pub fn dma_buf_backing_size(&self, len: u64) -> Option<u64> {
++        let core = self.core();
++        let coherent = core.coherence.is_none() || core.imports.uncached_dmabuf_coherent;
++        if core.closed()
++            || core.imports.dma_buf.is_none()
++            || !coherent
++            || len == 0
++            || len > core.max_block_len
++        {
++            return None;
++        }
++        let needs = memory::import_requirements(
++            core,
++            len,
++            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
++        );
++        // SAFETY: querying the host OS page size is always safe.
++        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++        let page = if page > 0 { page as u64 } else { 4096 };
++        let required = needs.size.max(len).checked_next_multiple_of(page)?;
++        (required <= core.max_block_len).then_some(required)
++    }
++
++    /// Whether direct region dma-bufs must be allocated from `/dev/dma_heap/system-uncached`
++    /// rather than cached `/dev/dma_heap/system` (true when the device's default Shared memory
++    /// type is non-coherent and the startup uncached dma-buf GPU coherence probe passed).
++    #[cfg(unix)]
++    pub fn region_dma_heap_uncached(&self) -> bool {
++        let core = self.core();
++        core.coherence.is_some() && core.imports.uncached_dmabuf_coherent
++    }
++
+     /// `newBufferWithBytesNoCopy:length:options:deallocator:`'s memory, from a Linux dma-buf: a
+     /// block over the dma-buf of `chunk`, its fd with the bytes imported of it, for the consumer to
+     /// place buffers in ([`Device::new_buffer`]) as in a block it took. Shared, as Metal's no-copy
+@@ -951,6 +1175,32 @@ impl Device {
+         length: u64,
+         release: Option<Box<dyn FnOnce() + Send>>,
+     ) -> Result<(Block, u32), Error> {
++        self.import_dma_buf_inner(chunk, length, release, false)
++    }
++
++    /// Like [`Device::import_dma_buf`], for a direct region dma-buf allocated by the host from a
++    /// heap whose hardware coherence was verified at startup (including
++    /// `/dev/dma_heap/system-uncached` on devices whose default Shared memory type is
++    /// non-coherent).
++    #[cfg(unix)]
++    pub fn import_coherent_dma_buf(
++        &self,
++        chunk: (std::os::fd::OwnedFd, u64),
++        length: u64,
++        release: Option<Box<dyn FnOnce() + Send>>,
++    ) -> Result<(Block, u32), Error> {
++        self.import_dma_buf_inner(chunk, length, release, true)
++    }
++
++    #[cfg(unix)]
++    fn import_dma_buf_inner(
++        &self,
++        chunk: (std::os::fd::OwnedFd, u64),
++        length: u64,
++        release: Option<Box<dyn FnOnce() + Send>>,
++        verified_coherent: bool,
++    ) -> Result<(Block, u32), Error> {
++        use std::os::fd::AsRawFd;
+         let core = self.core();
+         let handle = ImportHandle::DmaBuf;
+         if core.closed() {
+@@ -970,7 +1220,15 @@ impl Device {
+         };
+         let unreplayable = match reserved {
+             Ok(reserved) => {
+-                return self.import_bound(handle, vec![chunk], length, reserved, None, release)
++                return self.import_bound(
++                    handle,
++                    vec![chunk],
++                    length,
++                    reserved,
++                    None,
++                    release,
++                    verified_coherent,
++                )
+             }
+             Err(cause) => cause,
+         };
+@@ -980,7 +1238,8 @@ impl Device {
+         };
+         let offered = fd_types(fds, &fd)?;
+         let needs = memory::import_requirements(core, len, handle.vk());
+-        let shared_coherent = core.coherence.is_none();
++        let shared_coherent = core.coherence.is_none()
++            || (verified_coherent && core.imports.uncached_dmabuf_coherent);
+         let listed = needs.memory_type_bits;
+         let index = dma_buf_type(
+             handle,
+@@ -990,18 +1249,21 @@ impl Device {
+             &core.imports.dma_buf_types,
+         )
+         .map_err(Error::Limit)?;
+-        check_size(handle, len, &needs)?;
++        let fd_size = (needs.size > len)
++            .then(|| dma_buf_fd_size(fd.as_raw_fd()))
++            .flatten();
++        let alloc_size = dma_buf_alloc_size(handle, len, &needs, fd_size, core.max_block_len)?;
+         let duplicate = explicit_fd(core, &fd);
+         let own = Own::Import {
+             handle,
+             memory_type: index,
+-            bytes: len,
++            bytes: alloc_size,
+             bound: Err(unreplayable),
+             vk_mapped: false,
+         };
+         let max = memory::make_room(core);
+         // SAFETY: a type the dma-buf's query offered and its buffers can use.
+-        let import = || unsafe { import_fd(core, max, fd, (len, index), None) };
++        let import = || unsafe { import_fd(core, max, fd, (alloc_size, index), None) };
+         // SAFETY: as above.
+         let memory =
+             unsafe { memory::import(core, (len, index), length, handle.vk(), None, own, import) }?;
+@@ -1105,7 +1367,7 @@ impl Device {
+         let len = chunks_len(core, handle, sparse, &chunks)?;
+         check_guest_length(core, handle, length, len)?;
+         let reserved = sparse.reserve(&core.device, len).map_err(Error::Limit)?;
+-        self.import_bound(handle, chunks, length, reserved, None, release)
++        self.import_bound(handle, chunks, length, reserved, None, release, false)
+     }
+ 
+     /// No Metal counterpart: an import of dma-bufs at the device address of `capture`, the
+@@ -1171,6 +1433,7 @@ impl Device {
+             reserved,
+             Some(&capture),
+             release,
++            false,
+         )
+     }
+ 
+@@ -1301,6 +1564,7 @@ impl Device {
+     /// bytes, which the caller checked against the granule and the device's longest. At the device
+     /// address of `capture`, where it names one.
+     #[cfg(unix)]
++    #[allow(clippy::too_many_arguments)]
+     fn import_bound(
+         &self,
+         handle: ImportHandle,
+@@ -1309,6 +1573,7 @@ impl Device {
+         reserved: Reserved<'_>,
+         capture: Option<&crate::BlockCaptureInfo>,
+         release: Option<Release>,
++        verified_coherent: bool,
+     ) -> Result<(Block, u32), Error> {
+         let core = self.core();
+         let sparse = reserved.sparse;
+@@ -1355,7 +1620,8 @@ impl Device {
+             let listed = index.map_or(needs.memory_type_bits, |first: u32| {
+                 needs.memory_type_bits & (1 << first)
+             });
+-            let shared_coherent = core.coherence.is_none();
++            let shared_coherent = core.coherence.is_none()
++                || (verified_coherent && core.imports.uncached_dmabuf_coherent);
+             match dma_buf_type(
+                 handle,
+                 shared_coherent,
+@@ -1933,3 +2199,85 @@ fn identity(fd: std::os::fd::RawFd) -> Option<(libc::dev_t, libc::ino_t)> {
+         _ => None,
+     }
+ }
++
++/// The `allocation_size` for a dma-buf import of logical length `len`. When `needs.size <= len`,
++/// uses `len`. When a driver reports `needs.size > len` (e.g. Qualcomm Adreno), allows importing
++/// if the dma-buf's actual backing size (`fd_size`) covers `needs.size` and fits within `max_len`.
++#[cfg(unix)]
++fn dma_buf_alloc_size(
++    handle: ImportHandle,
++    len: u64,
++    needs: &vk::MemoryRequirements,
++    fd_size: Option<u64>,
++    max_len: u64,
++) -> Result<u64, Error> {
++    if needs.size <= len {
++        return Ok(len);
++    }
++    if let Some(size) = fd_size {
++        if size >= needs.size {
++            if size > max_len {
++                return Err(Error::Limit(Limit::BlockLen {
++                    len: size,
++                    max: max_len,
++                }));
++            }
++            return Ok(size);
++        }
++    }
++    check_size(handle, len, needs)?;
++    Ok(len)
++}
++
++/// Queries a dma-buf descriptor's backing size via `lseek(fd, 0, SEEK_END)`.
++#[cfg(unix)]
++fn dma_buf_fd_size(fd: std::os::fd::RawFd) -> Option<u64> {
++    // SAFETY: `fd` is an open descriptor whose seek position is restored below.
++    let end = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
++    if end <= 0 {
++        return None;
++    }
++    // SAFETY: reset offset to 0.
++    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
++    u64::try_from(end).ok()
++}
++
++#[cfg(all(test, unix))]
++mod dma_buf_size_tests {
++    use super::*;
++
++    #[test]
++    fn dma_buf_alloc_size_handles_exact_padded_and_short() {
++        let exact = vk::MemoryRequirements {
++            size: 4096,
++            alignment: 256,
++            memory_type_bits: 0x13,
++        };
++        assert_eq!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &exact, None, 1 << 30).unwrap(),
++            4096
++        );
++
++        let padded = vk::MemoryRequirements {
++            size: 4096 + 5300,
++            alignment: 256,
++            memory_type_bits: 0x13,
++        };
++        assert_eq!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(12288), 1 << 30).unwrap(),
++            12288
++        );
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(8192), 1 << 30),
++            Err(Error::Limit(Limit::ImportAlignment { .. }))
++        ));
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, None, 1 << 30),
++            Err(Error::Limit(Limit::ImportAlignment { .. }))
++        ));
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(16384), 12288),
++            Err(Error::Limit(Limit::BlockLen { .. }))
++        ));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index b52e0803d7281602b81f6d8ae3fc73820917935c..bbf0312f5d0d34b24eb829259128ae645adb00fa 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -5509,6 +5509,10 @@ pub(crate) fn import_requirements(
+ }
+ 
+ /// The memory requirements of a buffer of `len` bytes for `handle`, made with `flags`.
++///
++/// Queries via `vkCreateBuffer` + `vkGetBufferMemoryRequirements` first because some drivers
++/// (such as Qualcomm Adreno) ignore `VkExternalMemoryBufferCreateInfo` in `pCreateInfo->pNext`
++/// on `vkGetDeviceBufferMemoryRequirements`.
+ pub(crate) fn external_requirements(
+     device: &ash::Device,
+     len: u64,
+@@ -5517,12 +5521,20 @@ pub(crate) fn external_requirements(
+ ) -> vk::MemoryRequirements {
+     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+     let buffer = external_buffer(len, &mut external).flags(flags);
+-    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+-    let mut needs = vk::MemoryRequirements2::default();
+     // SAFETY: the device is live, and the create info valid: `len` is at most its
+     // `maxBufferSize`, its buffers import `handle` ([`crate::import`]), and a sparse one is asked
+     // only of a device made with `sparseBinding`, and one for capture and replay with that feature
+     // too ([`crate::import::binds_dma_bufs`], for the same flags).
++    if let Ok(created) = unsafe { device.create_buffer(&buffer, None) } {
++        // SAFETY: `created` is valid and just created on `device`.
++        let reqs = unsafe { device.get_buffer_memory_requirements(created) };
++        // SAFETY: `created` is unused and never bound.
++        unsafe { device.destroy_buffer(created, None) };
++        return reqs;
++    }
++    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
++    let mut needs = vk::MemoryRequirements2::default();
++    // SAFETY: fallback to the device query if temporary buffer creation failed.
+     unsafe { device.get_device_buffer_memory_requirements(&of, &mut needs) };
+     needs.memory_requirements
+ }
+@@ -5606,7 +5618,11 @@ pub(crate) unsafe fn import(
+     let numbers = core.pool.own_numbers();
+     // SAFETY: the buffer has device-address usage and is bound.
+     let address = unsafe { address_of(core, buffer) };
+-    core.counters.imported(len);
++    let imported_bytes = match own {
++        Own::Import { bytes, .. } => bytes,
++        _ => len,
++    };
++    core.counters.imported(imported_bytes);
+     Ok(Memory {
+         memory,
+         buffer,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index a0ad3e84685e99f1660b65eebac6ff40173e5013..1a8b0e734295bc0c70dfce8bd88e0f90acfb39a4 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2752;
++pub const RUNTIME_VERSION: u32 = 2753;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

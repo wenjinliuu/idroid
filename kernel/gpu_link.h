@@ -259,7 +259,8 @@ struct Reply {
   uint64_t key;
   // A block to map into the guest process; a size of 0 is none.
   // - For region-backed calls (Alloc, SurfaceBlock): region offset in the client's kOpen region fd,
-  //   mapped at g_window + map_offset.
+  //   mapped at g_window + map_offset. A kMethod reply with map_size != 0 may also carry a per-block
+  //   backing fd via SCM_RIGHTS, which is mapped from offset 0 instead of the shared region fd.
   // - For Shared pool takes (kMethod, selector kRgfxAccelMethodPoolTake = 16): byte offset inside
   //   the dma-buf fd passed via SCM_RIGHTS on that reply, mapped into a fresh guest VA (returned
   //   to the guest in out[0]). The guest returns the block via kRgfxAccelMethodPoolGive = 17 after
