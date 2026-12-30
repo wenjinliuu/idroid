@@ -94,6 +94,7 @@ public final class SettingsActivity extends Activity {
     private TextView title;
     private LinearLayout body;
     private ScrollView scroll;
+    private android.widget.Switch deviceCheckToggle;
     private TextView updateDetail, logsDetail, saveLogsDetail, desktopDetail, macTouchDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private Dialogs.Modal crashes;
@@ -226,6 +227,9 @@ public final class SettingsActivity extends Activity {
         if (page == Page.SUPPORT) {
             if (logsDetail != null && (collecting || logsFinished)) applyLogsResult(logsDetail);
             if (saveLogsDetail != null && (savingLogs || saveLogsFinished)) applySaveLogsResult(saveLogsDetail);
+            if (deviceCheckToggle != null)
+                deviceCheckToggle.setChecked(getSharedPreferences("panel", MODE_PRIVATE)
+                        .getBoolean(DeviceCheckReport.NEXT_BOOT, false));
             deliverPendingLogShare(this);
         }
         // Home survives a subpage visit, so its index can go stale: a setting changed on the
@@ -2536,6 +2540,14 @@ public final class SettingsActivity extends Activity {
         if (collecting || logsFinished) applyLogsResult(logsDetail);
         if (savingLogs || saveLogsFinished) applySaveLogsResult(saveLogsDetail);
         g = group(getString(R.string.settings_developer_diagnostics));
+        if (current == Device.MAC) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            deviceCheckToggle = ui.switchRow(g, getString(R.string.device_check_next),
+                    getString(R.string.device_check_detail), prefs.getBoolean(DeviceCheckReport.NEXT_BOOT, false),
+                    (button, checked) -> prefs.edit().putBoolean(DeviceCheckReport.NEXT_BOOT, checked).apply());
+            row(g, getString(R.string.device_check_report), getString(R.string.device_check_report_detail),
+                    v -> showDeviceCheckReport());
+        }
         if (current.ios()) {
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
@@ -4215,6 +4227,34 @@ public final class SettingsActivity extends Activity {
                 dialog.setMessage(message);
             });
         }, "app-crashes").start();
+    }
+
+    private void showDeviceCheckReport() {
+        java.io.File home = Device.MAC.home(this);
+        new Thread(() -> {
+            String report;
+            try {
+                report = DeviceCheckReport.read(home);
+            } catch (IOException | SecurityException e) {
+                report = null;
+            }
+            final String result = report;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
+                Dialogs.Builder dialog = Dialogs.builder(this)
+                        .setTitle(R.string.device_check_report).setNegativeButton(android.R.string.cancel, null);
+                if (result == null) dialog.setMessage(R.string.device_check_error);
+                else if (result.isEmpty()) dialog.setMessage(R.string.device_check_empty);
+                else dialog.setMessage(result)
+                        .setNeutralButton(R.string.exit_share, (d, w) -> LogShare.shareSummary(this, result))
+                        .setPositiveButton(android.R.string.copy, (d, w) -> {
+                            ClipboardManager cm = getSystemService(ClipboardManager.class);
+                            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText(
+                                    getString(R.string.device_check_report), result));
+                        });
+                dialog.show();
+            });
+        }, "device-check-report").start();
     }
 
     private void previewLogs() {

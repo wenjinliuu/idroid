@@ -426,6 +426,9 @@ final class Kernel {
         } else {
             clockBoot.delete();
         }
+        boolean deviceCheck = device == Device.MAC && !safe && program.isEmpty()
+                && panelPrefs.getBoolean(DeviceCheckReport.NEXT_BOOT, false);
+        if (deviceCheck) cmd.add("--device-check-log");
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
@@ -460,6 +463,8 @@ final class Kernel {
                 boot.gpu = requestsGpu;
                 boot.serviceGpu = gpu.contains("--gpu-only");
             }
+            if (deviceCheck && !panelPrefs.edit().remove(DeviceCheckReport.NEXT_BOOT).commit())
+                Log.w(TAG, "Cannot clear device check diagnostic request");
             if (repair && !panelPrefs.edit().remove(repairKey).commit())
                 Log.w(TAG, "Cannot clear icon rebuild request");
             ExitReport.watch(c, process);

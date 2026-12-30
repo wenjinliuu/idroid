@@ -55,6 +55,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "device_check_log.h"
 #include "maps_reader.h"
 #include "path.h"
 #include "sandbox.h"
@@ -653,6 +654,11 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
+  if (device_check::enabled && device_check::daemon(gpath)) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("OS_ACTIVITY_DT_MODE=")) return n;
+    out[n++] = "OS_ACTIVITY_DT_MODE=1";
+  }
   if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
     out[n++] = bluetooth::kTransport;
     return n;
@@ -1682,6 +1688,18 @@ static void clear_assumed_identity();
     const char* base = strrchr(resolved, '/');
     prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
     log_program(base ? base + 1 : resolved);
+    device_check::exec(resolved, self().pid);
+    // Normally launchd has already directed daemon stderr to /dev/null.
+    // Never forward the extra os_log output into the shared kernel log.
+    if (device_check::current && is_log_file(STDERR_FILENO)) {
+      int sink = open("/dev/null", O_WRONLY | O_CLOEXEC);
+      if (sink >= 0) {
+        if (dup2(sink, STDERR_FILENO) < 0) close(STDERR_FILENO);
+        close(sink);
+      } else {
+        close(STDERR_FILENO);
+      }
+    }
     ipc::set_task_comm(ipc::current_task(), base ? base + 1 : resolved);
     // A simulated headset can present plain black frames for many seconds
     // before Home exists. Tell the panel when these two system apps start.
@@ -1939,6 +1957,8 @@ void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (g) {
+    if (device_check::enabled)
+      device_check::event(device_check::process(g_exe_path), self().pid, "exit", status);
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
     if (Table::TweakDaemon* daemon =
@@ -2983,6 +3003,8 @@ void shed_under_pressure() {
       record_killed(victims[i].pid);
       history.shed(victims[i].path, now);
       if (respawn_guarded) idle_history.reaped(victims[i].path, now);
+      if (device_check::enabled)
+        device_check::event(device_check::process(victims[i].path), victims[i].pid, "jetsam", tier);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
            tier == 2 ? ", at work" : "");
@@ -5839,6 +5861,10 @@ trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
     case DirtyState::kSet:
       if (!may_signal_locked(*p, cred(), 9 /* SIGKILL */)) return trap::Sys::fail(d::EPERM_);
       error = p->dirty.set(p == &self(), arg != 0, now);
+      if (!error && device_check::enabled && p == &self() && device_check::current &&
+          (std::string_view(device_check::current) == "devicecheckd" ||
+           std::string_view(device_check::current) == "mobileactivationd"))
+        device_check::event(device_check::current, pid, arg ? "busy" : "idle");
       if (error == 0) p->memstat.on_dirty_transition(p->dirty, now);
       break;
     case DirtyState::kGet:

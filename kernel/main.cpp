@@ -39,6 +39,7 @@
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
+#include "device_check_log.h"
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
@@ -73,7 +74,7 @@ void usage() {
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
-          "[--p-cores PROGRAMS] [--e-cores PROGRAMS] "
+          "[--device-check-log] [--p-cores PROGRAMS] [--e-cores PROGRAMS] "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -128,6 +129,7 @@ int main(int argc, char** argv) {
   int first_pid = -1;
   bool packages_enabled = false;
   bool home_placement = false;
+  bool device_check_log = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -136,6 +138,7 @@ int main(int argc, char** argv) {
   int i = 1;
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+    else if (!strcmp(argv[i], "--device-check-log")) device_check_log = true;
     else if (!strcmp(argv[i], "--direct-lookup")) path::g_direct_lookup = true;
     else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
@@ -305,6 +308,11 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  if (device_check_log && identity::mac() && !log_on(Log::kTrap) && !strcmp(program, "/sbin/launchd")) {
+    device_check::start_ms = device_check::now_ms();
+    device_check::enabled = true;
+    device_check::event("launchd", 1, "enabled");
+  }
   if (fold_volume && !trap::set_casefold_volume(fold_volume)) {
     logf("ikernel: --casefold-volume requires a casefold directory under /Users/darwin/");
     return 2;

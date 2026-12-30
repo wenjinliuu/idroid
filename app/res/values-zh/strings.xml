@@ -349,6 +349,12 @@
     <string name="feedback_chooser">不分享设备信息，前往 GitHub 选择</string>
     <string name="settings_logs">分享日志</string>
     <string name="settings_logs_detail">iOS、GPU 和安装过程的日志，打包成 ZIP 文件</string>
+    <string name="device_check_next">下次启动时诊断 Mac 登录</string>
+    <string name="device_check_detail">开启后重启 macOS，再尝试登录一次。仅本次启动记录系统服务事件和错误码，不采集登录原文。</string>
+    <string name="device_check_report">查看登录诊断</string>
+    <string name="device_check_report_detail">再次重启 macOS 前，在此查看或分享过滤后的事件。</string>
+    <string name="device_check_empty">没有找到诊断事件。请开启诊断，重启 macOS 并尝试登录。请勿同时启用完整系统调用追踪。</string>
+    <string name="device_check_error">无法读取诊断日志。</string>
     <string name="settings_save_logs">保存日志到本地</string>
     <string name="settings_save_logs_detail">直接将日志 ZIP 保存到本机 Download 目录</string>
     <string name="logs_saved">已保存到 %1$s</string>

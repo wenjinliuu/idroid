@@ -68,6 +68,7 @@
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "device_check_log.h"
 #include "lock.h"
 #include "memobj.h"
 #include "open_guard.h"
@@ -4031,6 +4032,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return net_ctl_write(fd, staged.data(), len);
       }
       if (len && !vm::range_in_guest(args[0], len)) return Sys::fail(d::EFAULT_);
+      if (fd == 2 && device_check::current) {
+        iovec part{buf, len};
+        device_check::observe(proc::self_pid(), &part, 1, copy_in);
+      }
       if (!guarded && log_on(Log::kTrap) && len < 1024 && len > 0) {
         char t[200];
         size_t m = len < sizeof t - 1 ? len : sizeof t - 1;
@@ -4061,7 +4066,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                        : send(fd, buf, len, MSG_NOSIGNAL);
           },
           [len](size_t written) { return written < len; });
-      if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2) && len > 0) {
+      if (!guarded && r < 0 && errno == EBADF && (fd == 1 || (fd == 2 && !device_check::current)) && len > 0) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         char t[900];
         size_t m = len > sizeof t ? sizeof t : len;
@@ -4156,6 +4161,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (count <= 0 || count > 1024) return Sys::fail(d::EINVAL_);
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(args[0], count, iovs, 1024)) return Sys::fail(e);
+      if (fd == 2 && device_check::current)
+        device_check::observe(proc::self_pid(), iovs, count, copy_in);
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
         for (int k = 0; k < count && k < 8; ++k) {
           char t[600];
