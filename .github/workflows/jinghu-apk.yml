@@ -309,12 +309,25 @@ jobs:
           javac --release 8 -Xlint:-options -cp "$CP37" -d build/tv-tests tests/android/TvRemoteTest.java
           java -cp "build/tv-tests:$CP37" dev.idroid.panel.TvRemoteTest
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload APK directly (no zip wrapper)
+        id: apk-artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.NAME }}
-          path: out/
+          name: ${{ env.NAME }}.apk
+          path: out/${{ env.NAME }}.apk
+          archive: false
           retention-days: 14
           if-no-files-found: error
+
+      - name: Write build summary
+        run: |
+          SHA256=$(cut -d' ' -f1 "out/${{ env.NAME }}.apk.sha256")
+          {
+            echo "### ${{ env.NAME }}.apk"
+            echo "- Version: \`${{ steps.apk.outputs.version }}\`"
+            echo "- SHA-256: \`$SHA256\`"
+            echo "- Download: ${{ steps.apk-artifact.outputs.artifact-url }}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         with:

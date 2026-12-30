@@ -63,7 +63,10 @@ class DisplayOut {
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
     const char* panvk_ov = getenv("IDROID_PANVK_OVERLAY");
-    panvk_overlay_ = panvk_ && (!panvk_ov || !*panvk_ov || strcmp(panvk_ov, "0") != 0);
+    // On ARM Mali/XRING gralloc with PanVK over mali_kbase, COMPOSER_OVERLAY selects vendor
+    // AFBC/tiled layouts that SurfaceFlinger shows pure black. Keep CPU_READ_OFTEN by default
+    // and gate COMPOSER_OVERLAY behind opt-in IDROID_PANVK_OVERLAY=1.
+    panvk_overlay_ = panvk_ && panvk_ov && strcmp(panvk_ov, "1") == 0;
     if (panvk_) {
       say_("the display: PanVK AHB ring usage = %s",
            panvk_overlay_ ? "COMPOSER_OVERLAY" : "CPU_READ_OFTEN");
@@ -85,9 +88,8 @@ class DisplayOut {
     sink.ctx = this;
     sink.width = width_;
     sink.height = height_;
-    // RtAhbSwapchain queries VkAndroidHardwareBufferUsageANDROID when CPU_READ_OFTEN is absent,
-    // which on PanVK over kbase includes MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER.
-    // Set IDROID_PANVK_OVERLAY=0 to fall back to CPU_READ_OFTEN if a vendor gralloc shows black.
+    // PanVK defaults to CPU_READ_OFTEN so gralloc stays on linear uncompressed buffers that
+    // SurfaceFlinger scans out cleanly; set IDROID_PANVK_OVERLAY=1 to experiment with HWC overlay.
     sink.usage = (panvk_ && !panvk_overlay_)
         ? (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
