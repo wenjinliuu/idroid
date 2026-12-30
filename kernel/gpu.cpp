@@ -1734,9 +1734,10 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     const int fd = take_connection(&generation, &owner, require_open);
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
+    const bool may_recv_fd =
+        op == gpulink::kMethod && (selector == kRgfxSelPoolTake || selector == kRgfxSelAlloc);
     answered = exchange(fd, rq, struct_in.data(), rp, struct_out,
-                        selector == kRgfxSelPoolTake ? &recv_fd : nullptr, &submitted,
-                        selector == kRgfxSelPoolTake);
+                        may_recv_fd ? &recv_fd : nullptr, &submitted, may_recv_fd);
     // Closing the accelerator shuts down the socket even if the host has
     // not yet entered surface_block. Remember this connection's client id,
     // not the possibly reopened client. A failed send cannot have queued a packet.
@@ -1851,14 +1852,15 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       return kIOReturnNoMemory;
     }
   }
-  struct CloseRecvFd {
-    int* fd;
-    ~CloseRecvFd() {
-      if (*fd >= 0) ::close(*fd);
-    }
-  } close_recv_fd{&recv_fd};
-  if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
+  if (selector != kRgfxSelOpenContext && rp.map_size == 0) {
+    close_pending_pool_fd(recv_fd);
+    return 0;
+  }
   std::lock_guard<std::mutex> hold(g_lock);
+  struct CloseRecvFdLocked {
+    int* fd;
+    ~CloseRecvFdLocked() { close_pending_pool_fd_locked(*fd); }
+  } close_recv_fd{&recv_fd};
   if (generation != g_generation) return kIOReturnNotOpen;
   if (selector == kRgfxSelOpenContext) {
     if (!out.empty()) g_context = out[0];
