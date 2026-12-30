@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Deliberately separate from sharing the full log archive. Never include raw guest text. */
@@ -13,11 +14,13 @@ final class DeviceCheckReport {
     static final String NEXT_BOOT = "mac_device_check_next_boot";
     private static final String PREFIX = "device-check ";
     private static final Pattern EVENT = Pattern.compile(
-            "\\+[0-9]{1,13}ms (launchd|ChatGPT|devicecheckd|mobileactivationd|securityd|trustd)"
-            + " pid=[0-9]{1,10} (enabled|exec|exit|jetsam|busy|idle|stderr|limit|timeout|ucrt"
-            + "|certificate-failed|device-check|com\\.apple\\.MobileActivation\\.ErrorDomain"
+            "\\+[0-9]{1,13}ms (?:launchd|ChatGPT|devicecheckd|mobileactivationd|securityd|trustd)"
+            + " pid=[0-9]{1,10} (?:(enabled|exec|busy|idle|stderr|limit|timeout|ucrt"
+            + "|certificate-failed|device-check|dc-mention|failure-mention|ucrt-unavailable"
+            + "|entitlement-missing|unsupported|token-failed|connection-lost|aks-ref-unsupported) 0"
+            + "|(?:exit|jetsam|com\\.apple\\.MobileActivation\\.ErrorDomain|com\\.apple\\.devicecheck\\.error"
             + "|DCErrorDomain|NSURLErrorDomain|NSPOSIXErrorDomain|NSOSStatusErrorDomain"
-            + "|NSCocoaErrorDomain|kCFErrorDomainCFNetwork) -?[0-9]{1,10}");
+            + "|NSCocoaErrorDomain|kCFErrorDomainCFNetwork) -?[0-9]{1,10})");
 
     private DeviceCheckReport() {}
 
@@ -38,7 +41,10 @@ final class DeviceCheckReport {
                 if (next < 0) break; // may be reading during a write
                 if (next - start <= 160 && text.startsWith(PREFIX, start)) {
                     String event = text.substring(start + PREFIX.length(), next);
-                    if (EVENT.matcher(event).matches()) {
+                    Matcher match = EVENT.matcher(event);
+                    if (match.matches()) {
+                        // A zero on a marker is padding. Keep genuine zero-valued errors.
+                        if (match.group(1) != null) event = event.substring(0, match.end(1));
                         if (events.size() >= 160) events.removeFirst();
                         events.addLast(event);
                     }

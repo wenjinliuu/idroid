@@ -17,6 +17,7 @@ inline bool enabled = false;
 inline const char* current = nullptr;
 inline std::atomic<unsigned> lines{0};
 inline std::atomic<bool> seen_stderr{false};
+inline std::atomic<bool> seen_unsupported{false};
 inline int64_t start_ms = 0;
 
 inline const char* daemon(string_view path) {
@@ -51,7 +52,13 @@ inline void exec(const char* path, int pid) {
   current = daemon(path);
   lines.store(0, std::memory_order_relaxed);
   seen_stderr.store(false, std::memory_order_relaxed);
+  seen_unsupported.store(false, std::memory_order_relaxed);
   event(process(path), pid, "exec");
+}
+
+inline void ref_unsupported(int pid) {
+  if (current && !seen_unsupported.exchange(true, std::memory_order_relaxed))
+    event(current, pid, "aks-ref-unsupported");
 }
 
 struct Signal {
@@ -59,33 +66,56 @@ struct Signal {
   int code = 0;
 };
 
-// Parse only a numeric NSError code immediately following a known domain.
-// Do not copy error descriptions, URLs, headers or arbitrary domain names.
-inline Signal classify(string_view s) {
-  for (const auto domain : {"com.apple.MobileActivation.ErrorDomain", "DCErrorDomain",
-                            "NSURLErrorDomain", "NSPOSIXErrorDomain", "NSOSStatusErrorDomain",
-                            "NSCocoaErrorDomain", "kCFErrorDomainCFNetwork"}) {
-    size_t pos = s.find(domain);
-    if (pos == s.npos) continue;
-    auto tail = s.substr(pos + string_view(domain).size());
-    if (!tail.starts_with(" Code=")) continue;
-    tail.remove_prefix(6);
+// Keep only fixed domains and their integer codes. A single NSError may
+// contain another one (e.g. a network failure inside a DeviceCheck error).
+inline Signal domain_error(string_view s, const char* domain) {
+  const size_t length = string_view(domain).size();
+  for (size_t pos = s.find(domain); pos != s.npos; pos = s.find(domain, pos + length)) {
+    if (pos && string_view("= \t\r\n([{<:\"'").find(s[pos - 1]) == s.npos) continue;
+    auto tail = s.substr(pos + length);
+    if (tail.starts_with(" Code=") || tail.starts_with(" code ")) tail.remove_prefix(6);
+    else if (tail.starts_with(" error ")) tail.remove_prefix(7);
+    else continue;
     bool negative = tail.starts_with('-');
     if (negative) tail.remove_prefix(1);
     int64_t code = 0;
     size_t n = 0;
-    while (n < tail.size() && tail[n] >= '0' && tail[n] <= '9') {
+    while (n < tail.size() && n < 10 && tail[n] >= '0' && tail[n] <= '9')
       code = code * 10 + (tail[n++] - '0');
-      if (code > 2147483647) return {};
-    }
-    if (n && (n == tail.size() || string_view(" \t\r\n,;)}]").find(tail[n]) != s.npos))
+    if (n && code <= 2147483647 && (n == tail.size() || tail.substr(n).starts_with(".)") ||
+        string_view(" \t\r\n,;)}]").find(tail[n]) != s.npos))
       return {domain, static_cast<int>(negative ? -code : code)};
   }
-  if (s.find("UCRT") != s.npos) return {"ucrt"};
-  if (s.find("Failed to fetch client certificate") != s.npos) return {"certificate-failed"};
-  if (s.find("timed out") != s.npos || s.find("timeout") != s.npos) return {"timeout"};
-  if (s.find("DeviceCheck") != s.npos || s.find("devicecheck") != s.npos) return {"device-check"};
   return {};
+}
+
+// Keyword matches never imply a return code. In particular the process
+// name in the prefix of a log message can account for a DeviceCheck match.
+inline const char* keyword(string_view s) {
+  if (s.find("ucrt is unavailable") != s.npos) return "ucrt-unavailable";
+  if (s.find("failed to fetch client certificate") != s.npos) return "certificate-failed";
+  if (s.find("ucrt") != s.npos) return "ucrt";
+  if (s.find("failed to fetch value for entitlement") != s.npos ||
+      s.find("missing entitlement") != s.npos) return "entitlement-missing";
+  if (s.find("featureunsupported") != s.npos || s.find("not supported") != s.npos ||
+      s.find("unsupported") != s.npos) return "unsupported";
+  if (s.find("failed to generate token") != s.npos ||
+      s.find("token generation failed") != s.npos) return "token-failed";
+  if (s.find("timed out") != s.npos || s.find("timeout") != s.npos) return "timeout";
+  if (s.find("connection invalidated") != s.npos ||
+      s.find("connection interrupted") != s.npos) return "connection-lost";
+  if (s.find("devicecheck") != s.npos || s.find("appattest") != s.npos) {
+    if (s.find("failed") != s.npos || s.find("failure") != s.npos ||
+        s.find("denied") != s.npos) return "failure-mention";
+    return "dc-mention";
+  }
+  return nullptr;
+}
+
+inline void record(int pid, Signal signal) {
+  unsigned index = lines.fetch_add(1, std::memory_order_relaxed);
+  if (index < 128) event(current, pid, signal.name, signal.code);
+  if (index == 127) event(current, pid, "limit");
 }
 
 // A single writev can split the domain and code across iovecs. Never dereference
@@ -103,10 +133,24 @@ inline void observe(int pid, const iovec* vec, int count, Copy copy) {
   }
   if (!used) return;
   if (!seen_stderr.exchange(true, std::memory_order_relaxed)) event(current, pid, "stderr");
-  auto signal = classify({buf, used});
-  if (!signal.name) return;
-  unsigned index = lines.fetch_add(1, std::memory_order_relaxed);
-  if (index < 128) event(current, pid, signal.name, signal.code);
-  if (index == 127) event(current, pid, "limit");
+  // A code ending at the capture boundary might be a partial number.
+  if (used == sizeof buf) buf[used - 1] = '?';
+  bool matched = false;
+  for (const auto domain : {"com.apple.devicecheck.error", "DCErrorDomain",
+                            "com.apple.MobileActivation.ErrorDomain", "NSURLErrorDomain",
+                            "NSPOSIXErrorDomain", "NSOSStatusErrorDomain", "NSCocoaErrorDomain",
+                            "kCFErrorDomainCFNetwork"}) {
+    auto signal = domain_error({buf, used}, domain);
+    if (signal.name) {
+      record(pid, signal);
+      matched = true;
+    }
+  }
+  for (size_t i = 0; i < used; ++i)
+    if (buf[i] >= 'A' && buf[i] <= 'Z') buf[i] += 'a' - 'A';
+  const char* label = keyword({buf, used});
+  if (label && !(matched && (string_view(label) == "dc-mention" ||
+                             string_view(label) == "failure-mention")))
+    record(pid, {label});
 }
 }  // namespace idroid::device_check

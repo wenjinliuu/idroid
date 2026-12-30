@@ -41,6 +41,7 @@
 #include "bluetooth.h"
 #include "carplay_touch.h"
 #include "commpage.h"
+#include "device_check_log.h"
 #include "device_id.h"
 #include "frame_pace.h"
 #include "frame_phase.h"
@@ -7941,6 +7942,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
         if (r) {
+          // Status only, never inspect or log the request or response here.
+          if (device_check::current && r == aks::kReturnUnsupported)
+            device_check::ref_unsupported(proc::self_pid());
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;
           return true;

@@ -10,7 +10,9 @@
 - 内核选项为 `--device-check-log`，只用于 macOS 正常启动。事件前缀 `device-check`。Android 端只展示当前内核日志最后 2 MiB 中最后 160 个符合格式的事件。
 - `enabled` 为启动标记。`exec`、`exit`、`jetsam` 分别记录进入进程映像、正常退出路径上的等待状态、内存回收档位。ChatGPT 只记录这些进程事件。
 - `devicecheckd` 与 `mobileactivationd` 的 `busy` 和 `idle` 表示服务自己报告的忙闲变化。两者时间差是忙碌区间，不一定对应单次请求。回收晚于错误或位于空闲期，不能据此认定回收导致错误。
-- 上述两项服务及 `trustd`、`securityd` 使用 `OS_ACTIVITY_DT_MODE=1`。`stderr` 说明观察到该服务的首次标准错误输出。每次 write/writev 最多检查前 2048 字节，最多记录 128 次匹配，触顶记 `limit`。只记录已知域和整数错误码或固定关键词分类。关键词旁的 0 是占位符，不代表成功。系统服务也为其他应用工作，需要对齐时间。
+- 上述两项服务及 `trustd`、`securityd` 使用 `OS_ACTIVITY_DT_MODE=1`。`stderr` 说明观察到该服务的首次标准错误输出。每次 write/writev 最多检查前 2048 字节，每个服务进程最多记录 128 次匹配，触顶记 `limit`。一个写入可能包含多个错误域，每个域保留第一个匹配的整数错误码。系统服务也为其他应用工作，需要对齐时间。
+- `dc-mention` 只表示发现 DeviceCheck 或 AppAttest 字样，可能仅来自进程名前缀。`failure-mention`、`unsupported`、`entitlement-missing` 和 `timeout` 等也只表示关键词命中。摘要隐藏这些标记末尾的占位 0。带有错误域的 0（例如 `com.apple.devicecheck.error 0`）是实际从文本中提取的数字。
+- `aks-ref-unsupported` 表示受观察的服务调用 AppleKeyStore 引用密钥接口时收到不支持的返回值。每个进程映像最多记一次，不采集输入或输出内容。此事件本身无法确定具体操作或请求来源。
 - 只有启动或回收事件，不能判定设备验证失败原因。没有命中也不能证明认证正常。此选项不更改内存回收、设备身份、认证结果或网络请求。
 
 ## 主机测试
