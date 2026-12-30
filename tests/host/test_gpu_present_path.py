@@ -264,11 +264,11 @@ class PresentPath(unittest.TestCase):
         env['IDROID_VULKAN_DRIVER_NAME'] = 'libvulkan_panfrost.so'
         out_default = subprocess.run([self.program, 'usage'], env=env, check=True, timeout=20,
                                      stdout=subprocess.PIPE, text=True).stdout.strip()
-        self.assertEqual(int(out_default, 16), overlay)
-        env['IDROID_PANVK_OVERLAY'] = '0'
-        out_fallback = subprocess.run([self.program, 'usage'], env=env, check=True, timeout=20,
-                                      stdout=subprocess.PIPE, text=True).stdout.strip()
-        self.assertEqual(int(out_fallback, 16), cpu_read)
+        self.assertEqual(int(out_default, 16), cpu_read)
+        env['IDROID_PANVK_OVERLAY'] = '1'
+        out_optin = subprocess.run([self.program, 'usage'], env=env, check=True, timeout=20,
+                                   stdout=subprocess.PIPE, text=True).stdout.strip()
+        self.assertEqual(int(out_optin, 16), overlay)
 
 
 if __name__ == '__main__':
