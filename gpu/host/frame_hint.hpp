@@ -119,6 +119,10 @@ class FrameHint {
   using CreateSession = void* (*)(void* manager, const int32_t* tids, size_t size, int64_t target_ns);
   using UpdateTarget = int (*)(void* session, int64_t target_ns);
   using ReportActual = int (*)(void* session, int64_t actual_ns);
+  using ReportActual2 = int (*)(void* session, void* work_duration);
+  using WorkDurationCreate = void* (*)();
+  using WorkDurationRelease = void (*)(void* work_duration);
+  using WorkDurationSet = void (*)(void* work_duration, int64_t value);
   using CloseSession = void (*)(void* session);
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
   using MaxThreads = int (*)(void* manager);
@@ -163,7 +167,7 @@ class FrameHint {
     if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
     if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
         strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0 ||
-        strncmp(comm, "display-panvk", 13) == 0)
+        strncmp(comm, "display-panvk", 13) == 0 || strncmp(comm, "panvk-submit", 12) == 0)
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker(comm, "rvg-queue", 9) ||
@@ -280,6 +284,13 @@ class FrameHint {
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
+    ReportActual2 report2 = nullptr;
+    WorkDurationCreate wd_create = nullptr;
+    WorkDurationRelease wd_release = nullptr;
+    WorkDurationSet wd_set_start = nullptr;
+    WorkDurationSet wd_set_total = nullptr;
+    WorkDurationSet wd_set_cpu = nullptr;
+    WorkDurationSet wd_set_gpu = nullptr;
     CloseSession close = nullptr;
     SetThreads set_threads = nullptr;
     MaxThreads max_threads = nullptr;
@@ -298,6 +309,10 @@ class FrameHint {
       : say_(say), seams_(seams), manager_(manager) {
     defaults();
     loaded_ = true;
+  }
+
+  ~FrameHint() {
+    if (work_duration_ && seams_.wd_release) seams_.wd_release(work_duration_);
   }
 
   // The placement scan has already read every comm. Pass its result to the
@@ -379,11 +394,11 @@ class FrameHint {
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    auto send = [&](void* session, int64_t duration) {
+    auto send = [&](void* session, int64_t duration, int64_t gpu_duration) {
       if (!session) return 0;
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      return seams_.report(session, duration);
+      return report_work(session, duration, gpu_duration, now);
     };
     int64_t guest_ns = reported_ns;
     int64_t cpu = 0;
@@ -404,8 +419,8 @@ class FrameHint {
         guest_ns = std::max(guest_ns, effective_target * 2);
       }
     }
-    send(session_, reported_ns);
-    if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
+    send(session_, reported_ns, reported_ns);
+    if (send(guest_session_, guest_ns, 0) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
   }
 
@@ -582,6 +597,28 @@ class FrameHint {
     seams_.create = reinterpret_cast<CreateSession>(dlsym(lib, "APerformanceHint_createSession"));
     seams_.update_target = reinterpret_cast<UpdateTarget>(dlsym(lib, "APerformanceHint_updateTargetWorkDuration"));
     seams_.report = reinterpret_cast<ReportActual>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+    // Introduced in API 35: split GPU+CPU work duration reporting.
+    seams_.report2 = reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    seams_.wd_create = reinterpret_cast<WorkDurationCreate>(dlsym(lib, "AWorkDuration_create"));
+    seams_.wd_release = reinterpret_cast<WorkDurationRelease>(dlsym(lib, "AWorkDuration_release"));
+    seams_.wd_set_start =
+        reinterpret_cast<WorkDurationSet>(dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    seams_.wd_set_total =
+        reinterpret_cast<WorkDurationSet>(dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    seams_.wd_set_cpu =
+        reinterpret_cast<WorkDurationSet>(dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+    seams_.wd_set_gpu =
+        reinterpret_cast<WorkDurationSet>(dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
+    if (!seams_.report2 || !seams_.wd_create || !seams_.wd_release || !seams_.wd_set_start ||
+        !seams_.wd_set_total || !seams_.wd_set_cpu || !seams_.wd_set_gpu) {
+      seams_.report2 = nullptr;
+      seams_.wd_create = nullptr;
+      seams_.wd_release = nullptr;
+      seams_.wd_set_start = nullptr;
+      seams_.wd_set_total = nullptr;
+      seams_.wd_set_cpu = nullptr;
+      seams_.wd_set_gpu = nullptr;
+    }
     seams_.close = reinterpret_cast<CloseSession>(dlsym(lib, "APerformanceHint_closeSession"));
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
     seams_.preferred_rate =
@@ -1135,6 +1172,31 @@ class FrameHint {
     since_ = now;
   }
 
+  int report_work(void* session, int64_t total_ns, int64_t gpu_ns, int64_t now) {
+    if (!report2_disabled_ && seams_.report2 && seams_.wd_create && seams_.wd_release &&
+        seams_.wd_set_start && seams_.wd_set_total && seams_.wd_set_cpu && seams_.wd_set_gpu) {
+      if (!work_duration_) work_duration_ = seams_.wd_create();
+      if (work_duration_) {
+        const int64_t start_ns = now > total_ns ? now - total_ns : 1;
+        seams_.wd_set_start(work_duration_, start_ns);
+        seams_.wd_set_total(work_duration_, total_ns);
+        seams_.wd_set_cpu(work_duration_, total_ns);
+        seams_.wd_set_gpu(work_duration_, gpu_ns);
+        const int err = seams_.report2(session, work_duration_);
+        if (err == 0) {
+          if (!report2_logged_) {
+            report2_logged_ = true;
+            say_("the frame hint: API 35+ GPU+CPU work duration reporting active");
+          }
+          return 0;
+        }
+        report2_disabled_ = true;
+        say_("the frame hint: reportActualWorkDuration2 failed (%d); falling back to CPU-only reports", err);
+      }
+    }
+    return seams_.report(session, total_ns);
+  }
+
   void (*say_)(const char* fmt, ...);
   std::mutex lock_;  // all below
   Seams seams_;
@@ -1142,6 +1204,8 @@ class FrameHint {
   bool unsupported_ = false;  // the power HAL has no hint sessions: nothing more is tried
   void* manager_ = nullptr;
   void* session_ = nullptr;
+  void* work_duration_ = nullptr;
+  bool report2_disabled_ = false, report2_logged_ = false;
   std::vector<int32_t> tids_;  // the session's, sorted
   struct Guest {
     int32_t tid;

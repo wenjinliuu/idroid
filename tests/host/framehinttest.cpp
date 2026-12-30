@@ -2534,6 +2534,79 @@ void test_active_gpu_client_outranks_sleeping_queues() {
         "active gpu-client-4 displaces sleeping rvg-queue without displacing core kFrame threads");
 }
 
+void test_panvk_submit_and_work_duration2() {
+  check(FrameHint::classify_comm("panvk-submit") == FrameHint::ThreadKind::kFrame,
+        "panvk-submit classifies as kFrame");
+
+  struct WdState {
+    int64_t start = 0, total = 0, cpu = 0, gpu = 0;
+    int creates = 0, releases = 0, fail_on = 0;
+    struct Record {
+      void* session;
+      int64_t start, total, cpu, gpu;
+    };
+    std::vector<Record> records;
+  };
+  static WdState* wd_state = nullptr;
+  WdState state;
+  wd_state = &state;
+
+  Fake fake;
+  g = &fake;
+  fake.self = 100;
+  fake.threads = {100, 101, 102, 200};
+  fake.window = {101};
+  fake.frame = {102};
+  fake.vgpu = {200};
+  fake.guests = {{500, "WindowServer"}};
+  fake.now = 100000000LL;
+
+  FrameHint::Seams seams = test_seams();
+  seams.wd_create = []() -> void* {
+    ++wd_state->creates;
+    return wd_state;
+  };
+  seams.wd_release = [](void*) { ++wd_state->releases; };
+  seams.wd_set_start = [](void*, int64_t v) { wd_state->start = v; };
+  seams.wd_set_total = [](void*, int64_t v) { wd_state->total = v; };
+  seams.wd_set_cpu = [](void*, int64_t v) { wd_state->cpu = v; };
+  seams.wd_set_gpu = [](void*, int64_t v) { wd_state->gpu = v; };
+  seams.report2 = [](void* session, void*) -> int {
+    if (wd_state->fail_on > 0 && static_cast<int>(wd_state->records.size()) >= wd_state->fail_on)
+      return EINVAL;
+    wd_state->records.push_back({session, wd_state->start, wd_state->total, wd_state->cpu, wd_state->gpu});
+    return 0;
+  };
+
+  {
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(500, true);
+    hint.report(4000000, 8333333, true);
+    check(state.creates == 1 && state.records.size() == 2,
+          "reportActualWorkDuration2 reports host and guest sessions");
+    check(state.records[0].start == 96000000LL && state.records[0].total == 4000000 &&
+              state.records[0].cpu == 4000000 && state.records[0].gpu == 4000000,
+          "host session passes start, total, cpu, and gpu duration");
+    check(state.records[1].total == 4000000 && state.records[1].cpu == 4000000 &&
+              state.records[1].gpu == 0,
+          "guest session passes zero gpu duration");
+    check(fake.reports.empty(), "CPU-only report not called while reportActualWorkDuration2 succeeds");
+
+    // Simulate PowerHAL rejecting reportActualWorkDuration2: must fall back immediately and stay there.
+    state.fail_on = 2;
+    fake.now += 8333333;
+    hint.report(5000000, 8333333, true);
+    check(fake.reports.size() == 2 && fake.reports[0] == 5000000 && fake.reports[1] == 5000000,
+          "failed reportActualWorkDuration2 falls back to CPU-only report on the same frame");
+    fake.now += 8333333;
+    hint.report(3000000, 8333333, true);
+    check(state.records.size() == 2 && fake.reports.size() == 4,
+          "subsequent frames stay on CPU-only fallback after reportActualWorkDuration2 failure");
+  }
+  check(state.releases == 1, "AWorkDuration released on FrameHint destruction");
+  wd_state = nullptr;
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -2581,6 +2654,7 @@ int main() {
   test_no_import_workers_and_fresh_other_priority();
   test_guest_cold_launch_boost();
   test_active_gpu_client_outranks_sleeping_queues();
+  test_panvk_submit_and_work_duration2();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

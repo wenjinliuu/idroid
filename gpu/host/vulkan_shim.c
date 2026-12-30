@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <vulkan/vulkan.h>
 #include <unistd.h>
 
@@ -168,7 +169,16 @@ static VkResult VKAPI_CALL verify_panvk_create_device(VkPhysicalDevice phys,
                 (unsigned)drv.driverID, props.properties.deviceName);
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     }
-    return real_create_device(phys, info, alloc, dev);
+    // Mesa's vk_queue_start_submit_thread (MESA_VK_ENABLE_SUBMIT_THREAD=1) spawns its submit
+    // thread inside vkCreateDevice without calling pthread_setname_np, so Linux copies this
+    // thread's comm. Tag it as "panvk-submit" during device creation so FrameHint/GpuPerf place
+    // it in ThreadKind::kFrame (P-cores, nice -8, ADPF core slot) instead of lowest-tier kHost.
+    char saved_comm[16] = {0};
+    int renamed = prctl(PR_GET_NAME, saved_comm, 0, 0, 0) == 0 &&
+                  prctl(PR_SET_NAME, "panvk-submit", 0, 0, 0) == 0;
+    VkResult res = real_create_device(phys, info, alloc, dev);
+    if (renamed) prctl(PR_SET_NAME, saved_comm, 0, 0, 0);
+    return res;
 }
 
 __attribute__((visibility("default"))) PFN_vkVoidFunction VKAPI_CALL
