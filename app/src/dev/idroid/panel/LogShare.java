@@ -4,15 +4,22 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.file.attribute.FileTime;
 import java.text.SimpleDateFormat;
@@ -165,6 +172,52 @@ final class LogShare {
         chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
                 new android.content.ComponentName[] {new android.content.ComponentName(a, InstallActivity.class)});
         a.startActivity(chooser);
+    }
+
+    /**
+     * Saves a collected log ZIP directly into the device's Downloads folder without invoking the
+     * system share sheet (useful on ROMs whose share sheet has no "Save to Files" target).
+     * Returns a user-readable destination path (e.g. "Download/idroid-logs-20261230-141500.zip").
+     */
+    static String saveToDownloads(Context c, File zip) throws IOException {
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        String name = "idroid-logs-" + stamp + ".zip";
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver cr = c.getContentResolver();
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            Uri item = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (item == null) throw new IOException("cannot create Download entry");
+            try {
+                try (InputStream in = new FileInputStream(zip); OutputStream out = cr.openOutputStream(item)) {
+                    if (out == null) throw new IOException("no output stream");
+                    byte[] buf = new byte[64 << 10];
+                    for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                if (cr.update(item, done, null, null) != 1) throw new IOException("download not published");
+                return Environment.DIRECTORY_DOWNLOADS + "/" + name;
+            } catch (IOException | RuntimeException e) {
+                try {
+                    cr.delete(item, MediaStore.MediaColumns.IS_PENDING + " = 1", null);
+                } catch (RuntimeException ignored) {}
+                if (e instanceof IOException) throw (IOException) e;
+                throw new IOException(e);
+            }
+        }
+        File dir = c.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (dir == null) throw new IOException("no external Downloads directory");
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+        File dst = new File(dir, name);
+        try (InputStream in = new FileInputStream(zip); OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[64 << 10];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        }
+        return dst.getAbsolutePath();
     }
 
     /**

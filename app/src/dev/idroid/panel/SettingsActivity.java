@@ -94,7 +94,7 @@ public final class SettingsActivity extends Activity {
     private TextView title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail, desktopDetail, macTouchDetail;
+    private TextView updateDetail, logsDetail, saveLogsDetail, desktopDetail, macTouchDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
@@ -225,6 +225,7 @@ public final class SettingsActivity extends Activity {
         }
         if (page == Page.SUPPORT) {
             if (logsDetail != null && (collecting || logsFinished)) applyLogsResult(logsDetail);
+            if (saveLogsDetail != null && (savingLogs || saveLogsFinished)) applySaveLogsResult(saveLogsDetail);
             deliverPendingLogShare(this);
         }
         // Home survives a subpage visit, so its index can go stale: a setting changed on the
@@ -283,6 +284,13 @@ public final class SettingsActivity extends Activity {
     private static boolean logsFinishOk;
     private static String logsFinishError;
     private static java.io.File logsPendingZip;
+    private static int saveLogsSeq;
+    private static boolean savingLogs;
+    private static String savingLogsModel;
+    private static boolean saveLogsFinished;
+    private static String saveLogsFinishModel;
+    private static String saveLogsPath;
+    private static String saveLogsError;
 
     private static SettingsActivity activeInstance() {
         SettingsActivity a = resumedInstance.get();
@@ -927,6 +935,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_performance) summaryRes = R.string.settings_performance_detail;
         else if (titleRes == R.string.settings_feedback) summaryRes = R.string.settings_feedback_detail;
         else if (titleRes == R.string.settings_logs) summaryRes = R.string.settings_logs_detail;
+        else if (titleRes == R.string.settings_save_logs) summaryRes = R.string.settings_save_logs_detail;
         else if (titleRes == R.string.logs_text) summaryRes = R.string.logs_text_detail;
         else if (titleRes == R.string.exit_title) summaryRes = R.string.exit_detail;
         else if (titleRes == R.string.crashes_title) summaryRes = R.string.crashes_detail;
@@ -1398,6 +1407,9 @@ public final class SettingsActivity extends Activity {
                 R.drawable.ic_ui_home_diagnostics, cyan);
         indexSetting(R.string.settings_logs,
                 "logs share diagnostic kernel 日志 诊断 导出", Page.SUPPORT,
+                R.drawable.ic_ui_home_diagnostics, cyan);
+        indexSetting(R.string.settings_save_logs,
+                "save logs download local zip 保存 日志 下载 本地 导出", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
         indexSetting(R.string.logs_text,
                 "text logs preview 文本 日志 预览", Page.SUPPORT,
@@ -2518,8 +2530,11 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = ui.row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail),
                 R.string.settings_logs_help, v -> shareLogs());
+        saveLogsDetail = row(g, getString(R.string.settings_save_logs), getString(R.string.settings_save_logs_detail),
+                v -> saveLogs());
         row(g, getString(R.string.logs_text), getString(R.string.logs_text_detail), v -> previewLogs());
         if (collecting || logsFinished) applyLogsResult(logsDetail);
+        if (savingLogs || saveLogsFinished) applySaveLogsResult(saveLogsDetail);
         g = group(getString(R.string.settings_developer_diagnostics));
         if (current.ios()) {
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
@@ -4304,6 +4319,73 @@ public final class SettingsActivity extends Activity {
         detail.setText(logsFinishOk ? getString(R.string.settings_logs_detail)
                 : getString(R.string.logs_failed, logsFinishError));
         detail.setTextColor(logsFinishOk ? GREY : RED);
+    }
+
+    /** Collect the log ZIP on a worker thread and save it directly to Android's Downloads folder. */
+    private void saveLogs() {
+        final String model = Device.current(this).model;
+        if (savingLogs && (savingLogsModel == null || model.equals(savingLogsModel))) return;
+        final int seq = ++saveLogsSeq;
+        savingLogs = true;
+        savingLogsModel = model;
+        saveLogsFinished = false;
+        saveLogsFinishModel = null;
+        saveLogsPath = null;
+        saveLogsError = null;
+        if (saveLogsDetail != null) {
+            saveLogsDetail.setText(R.string.logs_collecting);
+            saveLogsDetail.setTextColor(GREY);
+        }
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            String saved = null;
+            String error = null;
+            try {
+                java.io.File zip = LogShare.collect(app);
+                saved = LogShare.saveToDownloads(app, zip);
+            } catch (IOException | RuntimeException e) {
+                error = String.valueOf(e.getMessage());
+            }
+            final String path = saved;
+            final String err = error;
+            runOnUiThread(() -> {
+                if (seq != saveLogsSeq) return;
+                savingLogs = false;
+                savingLogsModel = null;
+                saveLogsFinished = true;
+                saveLogsFinishModel = model;
+                saveLogsPath = path;
+                saveLogsError = err;
+                String toast = path != null ? getString(R.string.logs_saved, path)
+                        : getString(R.string.logs_failed, err);
+                android.widget.Toast.makeText(app, toast, android.widget.Toast.LENGTH_LONG).show();
+                SettingsActivity target = activeInstance();
+                if (target != null && target.page == Page.SUPPORT && target.saveLogsDetail != null)
+                    target.applySaveLogsResult(target.saveLogsDetail);
+            });
+        }, "logs-save").start();
+    }
+
+    private void applySaveLogsResult(TextView detail) {
+        String model = Device.current(this).model;
+        if (savingLogs) {
+            if (savingLogsModel != null && !model.equals(savingLogsModel)) {
+                detail.setText(R.string.settings_save_logs_detail);
+                detail.setTextColor(GREY);
+                return;
+            }
+            detail.setText(R.string.logs_collecting);
+            detail.setTextColor(GREY);
+            return;
+        }
+        if (!saveLogsFinished || !model.equals(saveLogsFinishModel)) {
+            detail.setText(R.string.settings_save_logs_detail);
+            detail.setTextColor(GREY);
+            return;
+        }
+        detail.setText(saveLogsPath != null ? getString(R.string.logs_saved, saveLogsPath)
+                : getString(R.string.logs_failed, saveLogsError));
+        detail.setTextColor(saveLogsPath != null ? GREEN : RED);
     }
 
     private void feedback() {
