@@ -159,6 +159,14 @@ static int run_fifo_test() {
 int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
   if (argc >= 2 && strcmp(argv[1], "fifo") == 0) _exit(run_fifo_test());
+  if (argc >= 2 && strcmp(argv[1], "usage") == 0) {
+    auto* out = new DisplayOut(say);
+    if (!out->start(64, 64, "exit 1 #")) _exit(2);
+    const RvgAndroidAhbSink sink = out->ahb_sink();
+    printf("%#llx\n", static_cast<unsigned long long>(sink.usage));
+    fflush(stdout);
+    _exit(0);
+  }
   if (argc >= 2 && strcmp(argv[1], "ram") == 0) {
     printf("%d %d %d %d %d %d\n",
            DisplayOut::ring_images_for_ram(0),
@@ -248,6 +256,19 @@ class PresentPath(unittest.TestCase):
         out = subprocess.run([self.program, 'ram'], check=True, timeout=20,
                              stdout=subprocess.PIPE, text=True).stdout.strip()
         self.assertEqual(out, '8 4 4 4 8 8')
+
+    def test_panvk_ahb_overlay_usage_and_override(self):
+        overlay = (1 << 9) | (1 << 8) | (1 << 11)
+        cpu_read = (1 << 9) | (1 << 8) | 3
+        env = {k: v for k, v in os.environ.items() if not k.startswith('IDROID_')}
+        env['IDROID_VULKAN_DRIVER_NAME'] = 'libvulkan_panfrost.so'
+        out_default = subprocess.run([self.program, 'usage'], env=env, check=True, timeout=20,
+                                     stdout=subprocess.PIPE, text=True).stdout.strip()
+        self.assertEqual(int(out_default, 16), overlay)
+        env['IDROID_PANVK_OVERLAY'] = '0'
+        out_fallback = subprocess.run([self.program, 'usage'], env=env, check=True, timeout=20,
+                                      stdout=subprocess.PIPE, text=True).stdout.strip()
+        self.assertEqual(int(out_fallback, 16), cpu_read)
 
 
 if __name__ == '__main__':

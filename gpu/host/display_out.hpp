@@ -62,6 +62,12 @@ class DisplayOut {
     width_ = width, height_ = height, relay_ = relay;
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
+    const char* panvk_ov = getenv("IDROID_PANVK_OVERLAY");
+    panvk_overlay_ = panvk_ && (!panvk_ov || !*panvk_ov || strcmp(panvk_ov, "0") != 0);
+    if (panvk_) {
+      say_("the display: PanVK AHB ring usage = %s",
+           panvk_overlay_ ? "COMPOSER_OVERLAY" : "CPU_READ_OFTEN");
+    }
     reader_ = make_reader(&window_);
     if (!reader_) return false;
     const pid_t parent = display_socket::direct_parent(getenv("IDROID_DISPLAY_DIRECT"), relay.c_str());
@@ -79,7 +85,10 @@ class DisplayOut {
     sink.ctx = this;
     sink.width = width_;
     sink.height = height_;
-    sink.usage = panvk_
+    // RtAhbSwapchain queries VkAndroidHardwareBufferUsageANDROID when CPU_READ_OFTEN is absent,
+    // which on PanVK over kbase includes MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER.
+    // Set IDROID_PANVK_OVERLAY=0 to fall back to CPU_READ_OFTEN if a vendor gralloc shows black.
+    sink.usage = (panvk_ && !panvk_overlay_)
         ? (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
         : (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
@@ -982,6 +991,7 @@ class DisplayOut {
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   bool panvk_ = false;
+  bool panvk_overlay_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
   DisplayGate gate_;
   DisplayPace pace_;
