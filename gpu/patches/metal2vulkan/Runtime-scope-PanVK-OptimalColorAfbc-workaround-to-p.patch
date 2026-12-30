@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wenjinliuu <wenjinliuu@outlook.com>
+Date: Wed, 30 Dec 2026 06:58:43 +0000
+Subject: [PATCH] Runtime: scope PanVK OptimalColorAfbc workaround to pre-v13
+ Mali GPUs
+
+The PanVK 16x16 rainbow/black tile corruption in #3388 and #3603 occurred
+on Valhall v9 GPUs (Mali-G57/G68). Add an optional gpu_id_below bound to
+driver_bugs::Row and scope MESA_PANVK's OptimalColorAfbc row to
+gpu_id < 0xd000_0000 (PAN_ARCH < 13) so 5th-gen v13 Mali-G925-Immortalis
+keeps 2D optimal color AFBC compression enabled while older GPUs and
+unknown device IDs remain protected.
+
+Bump RUNTIME_VERSION from 2750 to 2751.
+
+Upstream-Status: Pending
+Signed-off-by: wenjinliuu <wenjinliuu@outlook.com>
+---
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 38 ++++++++++++++++---
+ .../src/tests/driver_bugs.rs                  | 15 ++++++++
+ .../src/tests/one_path.rs                     | 10 ++++-
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 4 files changed, 58 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 53f166ee29dfa8e06f38ce88a37f667dd3ae7d6f..512e168291fc7b0e31c14538c97a78340acb0517 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -19,6 +19,7 @@ struct Row {
+     driver: vk::DriverId,
+     first: u32,
+     fixed: Option<u32>,
++    gpu_id_below: Option<u32>,
+     driver_info_exact: Option<&'static str>,
+     driver_info_exclude: &'static [&'static str],
+ }
+@@ -39,6 +40,12 @@ macro_rules! rows {
+     (@fixed $fixed:literal) => {
+         Some($fixed)
+     };
++    (@gpu_id_below) => {
++        None
++    };
++    (@gpu_id_below $below:literal) => {
++        Some($below)
++    };
+     (@exact) => {
+         None
+     };
+@@ -55,6 +62,7 @@ macro_rules! rows {
+         bug: $bug:expr,
+         driver: $driver:expr,
+         versions: $first:literal..$($fixed:literal)?,
++        $(gpu_id_below: $gpu_id_below:literal,)?
+         $(driver_info_exact: $exact:literal,)?
+         $(driver_info_exclude: &[$($exclude:literal),* $(,)?],)?
+         repro: $repro:literal,
+@@ -66,6 +74,7 @@ macro_rules! rows {
+             driver: $driver,
+             first: $first,
+             fixed: rows!(@fixed $($fixed)?),
++            gpu_id_below: rows!(@gpu_id_below $($gpu_id_below)?),
+             driver_info_exact: rows!(@exact $($exact)?),
+             driver_info_exclude: rows!(@exclude $([$($exclude),*])?),
+         },)*]
+@@ -512,11 +521,13 @@ const ROWS: &[Row] = rows! {
+     // Mesa PanVK on ARM Mali Bifrost/Valhall (Mali-G57 MC2 #3388, Mali-G68 #3603):
+     // single-sample 2D colour OPTIMAL images with AFBC enabled produce persistent 16x16
+     // rainbow/black tile corruption on app icons and UI elements across both r10 and r11.
+-    // Keep those images off AFBC via the same OptimalColorAfbc path used on Mali r49p1.
++    // Scope to pre-v13 Mali GPUs (`gpu_id < 0xd000_0000`, i.e. PAN_ARCH < 13) so 5th-gen v13
++    // Mali-G925-Immortalis (`0xd800_xxxx`) retains hardware AFBC compression.
+     DriverBug {
+         bug: DriverBug::OptimalColorAfbc,
+         driver: vk::DriverId::MESA_PANVK,
+         versions: 0..,
++        gpu_id_below: 0xd000_0000,
+         repro: "https://github.com/tiann/iDroid/issues/3603",
+     },
+     DriverBug {
+@@ -600,12 +611,18 @@ const ROWS: &[Row] = rows! {
+     },
+ };
+ 
+-/// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+-/// `driverInfo` bytes `info`, in the table's order.
+-pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Vec<DriverBug> {
++/// The bugs of the rows that apply to a driver of ID `driver` at version `version`, GPU ID
++/// `gpu_id`, and `driverInfo` bytes `info`, in the table's order.
++pub(crate) fn applying_to_gpu(
++    driver: vk::DriverId,
++    version: u32,
++    gpu_id: u32,
++    info: &[u8],
++) -> Vec<DriverBug> {
+     (ROWS.iter())
+         .filter(|row| row.driver == driver && row.first <= version)
+         .filter(|row| row.fixed.is_none_or(|fixed| version < fixed))
++        .filter(|row| row.gpu_id_below.is_none_or(|below| gpu_id < below))
+         .filter(|row| {
+             row.driver_info_exact
+                 .is_none_or(|exact| info == exact.as_bytes())
+@@ -619,6 +636,12 @@ pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Ve
+         .collect()
+ }
+ 
++/// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
++/// `driverInfo` bytes `info`, in the table's order.
++pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Vec<DriverBug> {
++    applying_to_gpu(driver, version, 0, info)
++}
++
+ /// The bugs of the rows that apply to the driver whose properties are `properties` and
+ /// `vulkan12`, in the table's order.
+ pub(crate) fn applying(
+@@ -628,5 +651,10 @@ pub(crate) fn applying(
+     let info = vulkan12
+         .driver_info_as_c_str()
+         .map_or(&[][..], std::ffi::CStr::to_bytes);
+-    applying_to(vulkan12.driver_id, properties.driver_version, info)
++    applying_to_gpu(
++        vulkan12.driver_id,
++        properties.driver_version,
++        properties.device_id,
++        info,
++    )
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 19b60b92f5cf88265928bae162b71b98e6672eb2..bd0d21603f5dab5084a6156fe0184957361ec51a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -712,4 +712,19 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+ fn panvk_optimal_color_afbc_bug() {
+     let bugs = applying_to(vk::DriverId::MESA_PANVK, 0, b"");
+     assert_eq!(bugs, vec![DriverBug::OptimalColorAfbc]);
++    let for_gpu = |device_id: u32| {
++        let properties = vk::PhysicalDeviceProperties {
++            device_id,
++            ..Default::default()
++        };
++        let vulkan12 = vk::PhysicalDeviceVulkan12Properties {
++            driver_id: vk::DriverId::MESA_PANVK,
++            ..Default::default()
++        };
++        applying(&properties, &vulkan12)
++    };
++    assert_eq!(for_gpu(0x9093_0000), vec![DriverBug::OptimalColorAfbc]);
++    assert_eq!(for_gpu(0x9094_0000), vec![DriverBug::OptimalColorAfbc]);
++    assert_eq!(for_gpu(0xc800_0000), vec![DriverBug::OptimalColorAfbc]);
++    assert_eq!(for_gpu(0xd800_0000), Vec::<DriverBug>::new());
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 5a84b59b8ca047662ccfb8c18ad90c849c82e543..99c6078322e80f29680c6efd5c71959885a33f65 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -174,7 +174,15 @@ const ALLOWED: &[(&str, &str)] = &[
+     ),
+     (
+         "metal2vulkan-runtime/src/driver_bugs.rs",
+-        "applying_to(vulkan12.driver_id, properties.driver_version, info)",
++        "vulkan12.driver_id,",
++    ),
++    (
++        "metal2vulkan-runtime/src/driver_bugs.rs",
++        "properties.driver_version,",
++    ),
++    (
++        "metal2vulkan-runtime/src/driver_bugs.rs",
++        "properties.device_id,",
+     ),
+     // The translator's `DeviceDescription`, which carries the identity for reports; nothing that
+     // derives reads it (`from_queries_derives_one_profile_whatever_the_identity`).
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 4ff0a2423aec66403fd9785687c9e6e036486387..6e3b07bec057f717780ca818a8b312907115cda9 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2750;
++pub const RUNTIME_VERSION: u32 = 2751;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

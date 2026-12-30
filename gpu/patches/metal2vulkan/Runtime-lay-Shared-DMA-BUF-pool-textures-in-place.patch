@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wenjinliuu <wenjinliuu@outlook.com>
+Date: Wed, 30 Dec 2026 06:59:31 +0000
+Subject: [PATCH] Runtime: lay Shared DMA-BUF pool textures in place
+
+Allow buffer-backed textures over exported Shared DMA_BUF pool blocks to
+bind directly in place via Laid::SharedDmaBuf instead of forcing every
+such texture onto OverCause::Dedicated copies.
+
+Chain VkExternalMemoryImageCreateInfo(DMA_BUF_EXT), check EXPORTABLE and
+!DEDICATED_ONLY on VK_IMAGE_TILING_LINEAR first and fall back to
+DRM_FORMAT_MOD_LINEAR via Explicit::InBlock for non-attachment,
+non-storage usages when LINEAR is unsupported, preserving initial bytes
+with the existing one-time Keep::Restore move home.
+
+Bump RUNTIME_VERSION from 2751 to 2752.
+
+Upstream-Status: Pending
+Signed-off-by: wenjinliuu <wenjinliuu@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 100 +++++++++++++++------
+ crates/metal2vulkan/src/cache/mod.rs       |   2 +-
+ 2 files changed, 75 insertions(+), 27 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 39c181ef801a576f1ae192abacfdf95a26077416..6a932bf4681532bca409e6aad4963aa418489a2f 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4199,20 +4199,22 @@ impl Device {
+             offset,
+             size: span.unwrap_or(bytes),
+             keep: match (laid, &named, texels) {
+-                (Some(Laid::HostMemory { .. }), Some(named), Some(rows)) => Keep::Restore {
+-                    rows,
+-                    scratch: Mutex::new(None),
+-                    kind: OverCopyKind {
+-                        cause: OverCause::HostMemoryRestore,
+-                        pixel_format: d.pixel_format,
+-                        width: d.width,
+-                        height: d.height,
+-                        usage: d.usage,
+-                        bytes_per_row: named.place.bytes_per_row,
+-                    },
+-                    class: MemoryClass::Shared,
+-                    shared: Arc::default(),
+-                },
++                (Some(Laid::HostMemory { .. } | Laid::SharedDmaBuf { .. }), Some(named), Some(rows)) => {
++                    Keep::Restore {
++                        rows,
++                        scratch: Mutex::new(None),
++                        kind: OverCopyKind {
++                            cause: OverCause::HostMemoryRestore,
++                            pixel_format: d.pixel_format,
++                            width: d.width,
++                            height: d.height,
++                            usage: d.usage,
++                            bytes_per_row: named.place.bytes_per_row,
++                        },
++                        class: MemoryClass::Shared,
++                        shared: Arc::default(),
++                    }
++                }
+                 _ => Keep::Acquire,
+             },
+         });
+@@ -5208,6 +5210,11 @@ fn check_over(
+             {
+                 Some(Laid::HostMemory { explicit: true })
+             }
++            Laid::SharedDmaBuf { explicit: false }
++                if explicit_host_usage_allowed(plan.linear_usage()) =>
++            {
++                Some(Laid::SharedDmaBuf { explicit: true })
++            }
+             _ => None,
+         };
+         if let Some(explicit) = explicit {
+@@ -5292,7 +5299,7 @@ fn check_over(
+     } else if !extent {
+         // An import's linear image is asked of its external query for the handle.
+         Err(match laid {
+-            Laid::DmaBuf { .. } => OverCause::DmaBuf,
++            Laid::DmaBuf { .. } | Laid::SharedDmaBuf { .. } => OverCause::DmaBuf,
+             Laid::HostMemory { .. } => OverCause::HostMemory,
+             Laid::Own => OverCause::Linear,
+         })
+@@ -5594,9 +5601,9 @@ impl Ground {
+         };
+         let kind = match own {
+             Some(own) => own_laid(core, own),
+-            // A Shared pool allocation exported as a DMA_BUF cannot bind a non-external image
+-            // directly (VUID-vkBindImageMemory-memory-02728); use the separate-image copy path.
+-            None if memory.is_exported_dmabuf() => Err(OverCause::Dedicated),
++            // A Shared pool allocation exported as a DMA_BUF requires an external DMA_BUF image
++            // (VUID-vkBindImageMemory-memory-02728) with a one-time restore move home.
++            None if memory.is_exported_dmabuf() => Ok(Laid::SharedDmaBuf { explicit: false }),
+             None => Ok(Laid::Own),
+         };
+         let range = memory.range(at);
+@@ -5669,7 +5676,9 @@ fn tiling_features(
+ ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
+     let (linear, optimal) = core.format_features(format);
+     match laid {
+-        Laid::DmaBuf { explicit: true } | Laid::HostMemory { explicit: true } => (
++        Laid::DmaBuf { explicit: true }
++        | Laid::HostMemory { explicit: true }
++        | Laid::SharedDmaBuf { explicit: true } => (
+             crate::surface::mod_linear_features(core, format).unwrap_or_default(),
+             optimal,
+         ),
+@@ -5684,10 +5693,27 @@ fn tiling_features(
+ /// is always bound in an import of its own, dedicated to it, so an answer of dedicated only is no
+ /// bar.
+ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk::Extent3D> {
+-    let (handle, dedicated_ok) = match laid {
+-        Laid::DmaBuf { explicit: true } => (vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, true),
++    let (handle, tiling, required, dedicated_ok) = match laid {
++        Laid::DmaBuf { explicit: true } => (
++            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
++            vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
++            vk::ExternalMemoryFeatureFlags::IMPORTABLE,
++            true,
++        ),
+         Laid::HostMemory { explicit: true } => (
+             vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
++            vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
++            vk::ExternalMemoryFeatureFlags::IMPORTABLE,
++            false,
++        ),
++        Laid::SharedDmaBuf { explicit } => (
++            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
++            if explicit {
++                vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
++            } else {
++                vk::ImageTiling::LINEAR
++            },
++            vk::ExternalMemoryFeatureFlags::EXPORTABLE,
+             false,
+         ),
+         _ => return linear_extent(core, shape, plan, laid.handle()),
+@@ -5697,9 +5723,8 @@ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk
+     if linear_refused(core, plan) {
+         return None;
+     }
+-    let tiling = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
+     let (max, features) = imported_extent(core, shape, plan, handle, tiling)?;
+-    (features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
++    (features.contains(required)
+         && (dedicated_ok || !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)))
+     .then_some(max)
+ }
+@@ -5741,6 +5766,12 @@ enum Laid {
+     /// place for non-attachment, non-storage usages where the device makes no `LINEAR` image for
+     /// host memory's handle ([`check_over`]); else a `LINEAR` image bound in the import.
+     HostMemory { explicit: bool },
++    /// A Shared pool allocation exported as a `DMA_BUF_EXT` handle (`memory.is_exported_dmabuf()`):
++    /// the image is made for `DMA_BUF_EXT`, undefined, and its move home restores the bytes under
++    /// it once ([`Keep::Restore`]). `explicit`: an explicit `DRM_FORMAT_MOD_LINEAR` image bound
++    /// directly in the block (`Explicit::InBlock`, plane offset 0) for non-attachment, non-storage
++    /// usages when `LINEAR` is unsupported for `DMA_BUF_EXT`.
++    SharedDmaBuf { explicit: bool },
+ }
+ 
+ /// Whether a host-memory texture's `linear_usage` is eligible for the explicit
+@@ -5757,7 +5788,9 @@ impl Laid {
+     fn handle(self) -> Option<vk::ExternalMemoryHandleTypeFlags> {
+         match self {
+             Laid::Own => None,
+-            Laid::DmaBuf { .. } => Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
++            Laid::DmaBuf { .. } | Laid::SharedDmaBuf { .. } => {
++                Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
++            }
+             Laid::HostMemory { .. } => Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
+         }
+     }
+@@ -8138,9 +8171,12 @@ fn over_bind(
+     let rows = u64::from(d.height) * bytes_per_row;
+     let reach = render_reach(rows, ground.length - offset);
+     let dma_buf = (ground.dma_buf).filter(|_| matches!(laid, Laid::DmaBuf { explicit: true }));
+-    let restore_limit = matches!(laid, Laid::HostMemory { .. }).then_some(ground.length - offset);
++    let restore_limit = matches!(laid, Laid::HostMemory { .. } | Laid::SharedDmaBuf { .. })
++        .then_some(ground.length - offset);
+     let explicit = match laid {
+-        Laid::HostMemory { explicit: true } => Explicit::InBlock,
++        Laid::HostMemory { explicit: true } | Laid::SharedDmaBuf { explicit: true } => {
++            Explicit::InBlock
++        }
+         _ => dma_buf.map_or(Explicit::None, Explicit::DmaBuf),
+     };
+     OverBind {
+@@ -15885,4 +15921,16 @@ mod explicit_in_block_tests {
+             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
+         ));
+     }
++
++    #[test]
++    fn shared_dmabuf_laid_uses_dmabuf_handle() {
++        assert_eq!(
++            Laid::SharedDmaBuf { explicit: false }.handle(),
++            Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
++        );
++        assert_eq!(
++            Laid::SharedDmaBuf { explicit: true }.handle(),
++            Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
++        );
++    }
+ }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6e3b07bec057f717780ca818a8b312907115cda9..a0ad3e84685e99f1660b65eebac6ff40173e5013 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2751;
++pub const RUNTIME_VERSION: u32 = 2752;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
